@@ -8,13 +8,13 @@ const { createRequire } = require('node:module');
 const { compileFunction } = require('node:vm');
 const CHANNEL = '333333333333333333', SOURCE = '444444444444444444', SENT = '555555555555555555';
 
-function fixture(makeRequest, configuredRequest = DefaultRestOptions.makeRequest) {
+function fixture(makeRequest, configuredRequest = DefaultRestOptions.makeRequest, prepareVideo) {
     const optionsSeen = [], client = { token: 'fixture-only', options: { jsonTransformer: value => value, failIfNotExists: true },
         rest: { options: { ...DefaultRestOptions, makeRequest: configuredRequest } } };
     const channel = { id: CHANNEL, client, messages: { cache: new Map(), resolveId: value => value?.id || value,
         _add: value => ({ ...value, channel, client }) } };
     const source = { id: SOURCE, channel, client };
-    const sender = createSingleAttemptSender({ restFactory: options => {
+    const sender = createSingleAttemptSender({ prepareVideo, restFactory: options => {
         optionsSeen.push(options); return new REST({ ...options, makeRequest });
     } });
     return { client, channel, source, sender, optionsSeen };
@@ -194,4 +194,30 @@ test('two streamed ten-attachment posts retain order and delete the source after
         { files: images.slice(10), content: 'second', send: 'channel', requiresPreviousSuccess: true }]);
     assert.deepEqual(seen, [{ count: 10, content: 'first' }, { count: 10, content: 'second' }]);
     assert.equal(result.outcome, 'F'); assert.deepEqual(f.post, ['delete']);
+});
+
+test('X attachment filenames are corrected even when streaming falls back to the Discord SDK', async t => {
+    const photo = 'https://pbs.twimg.com/media/name-without-extension?format=jpg&name=orig';
+    const unknown = 'https://pbs.twimg.com/media/text-response';
+    const data = Buffer.from('524946460000000057454250', 'hex');
+    const { MockAgent, getGlobalDispatcher, setGlobalDispatcher } = createRequire(require.resolve('discord.js'))('undici');
+    const previous = getGlobalDispatcher(), agent = new MockAgent();
+    agent.disableNetConnect();
+    setGlobalDispatcher(agent);
+    t.after(async () => { setGlobalDispatcher(previous); await agent.close(); });
+    const upstream = agent.get('https://pbs.twimg.com');
+    upstream.intercept({ path: '/media/name-without-extension?format=jpg&name=orig' })
+        .reply(200, data, { headers: { 'content-type': 'application/octet-stream' } });
+    upstream.intercept({ path: '/media/text-response' })
+        .reply(200, 'unrecognized', { headers: { 'content-type': 'text/plain' } });
+    let sent;
+    const f = fixture(async (_url, init) => {
+        sent = init.body;
+        return jsonResponse(200, { id: SENT, channel_id: CHANNEL });
+    }, DefaultRestOptions.makeRequest, async () => null);
+    await f.sender.forMessage(f.source, 'channel').send({ files: [{ attachment: photo, name: 'SPOILER_photo' }, unknown] });
+    agent.assertNoPendingInterceptors();
+    assert.equal(sent.get('files[0]').name, 'SPOILER_photo.webp');
+    assert.deepEqual(Buffer.from(await sent.get('files[0]').arrayBuffer()), data);
+    assert.equal(sent.get('files[1]').name, 'text-response');
 });

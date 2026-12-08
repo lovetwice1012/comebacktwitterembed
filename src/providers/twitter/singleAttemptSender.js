@@ -1,6 +1,7 @@
 'use strict';
 
 const { REST, Routes, Message, MessagePayload, DefaultRestOptions } = require('discord.js');
+const { describeTwitterPhoto, twitterPhotoFilename } = require('./attachmentNames');
 
 // An HTTP 413 proves non-delivery only if the SDK did not silently retry a
 // previous POST whose acknowledgement was lost. Keep a dedicated manager for
@@ -53,6 +54,11 @@ function createSingleAttemptSender({ restFactory = options => new REST(options),
             } else {
                 const resolved = MessagePayload.create(channel, payload, reply).resolveBody();
                 const { body, files } = await resolved.resolveFiles();
+                for (const [index, file] of files.entries()) {
+                    const source = payload.files[index];
+                    const photo = describeTwitterPhoto(typeof source === 'string' ? source : source?.attachment, source?.name);
+                    file.name = twitterPhotoFilename(photo, file.data, file.contentType ?? '') || file.name;
+                }
                 raw = await rest.post(Routes.channelMessages(channel.id), { body, files });
             }
             if (!/^\d{16,22}$/.test(String(raw?.id || '')) || String(raw.channel_id) !== String(channel.id))

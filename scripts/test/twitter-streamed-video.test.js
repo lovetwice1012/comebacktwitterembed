@@ -354,3 +354,30 @@ test('streamed multipart keeps the signed request URL while uploading a clean im
         await staged.cleanup(); assert.deepEqual(await fs.readdir(root), []);
     } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
+
+test('streamed X photos get filename extensions from the downloaded bytes and CDN format', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cbte-x-image-name-'));
+    const first = 'https://pbs.twimg.com/media/first?format=jpg&name=orig';
+    const second = 'https://pbs.twimg.com/media/second?format=avif&name=large';
+    const third = 'https://pbs.twimg.com/media/third.jpeg:orig?name=orig';
+    const png = Buffer.from('89504e470d0a1a0a', 'hex');
+    const downloaded = [];
+    let staged;
+    try {
+        staged = await prepare([first, { attachment: second, name: 'SPOILER_second' }, third], {
+            tmpdir: root,
+            fetch: async url => {
+                downloaded.push(url);
+                const bytes = url === first ? png : Buffer.from('fixture');
+                return { ...response(bytes), headers: { get: key => key === 'content-length' ? String(bytes.length) : 'application/octet-stream' } };
+            },
+        });
+        assert.ok(staged);
+        assert.deepEqual(downloaded.sort(), [first, second, third].sort());
+        assert.deepEqual(staged.files.map(file => file.name), ['first.png', 'SPOILER_second.avif', 'third.jpeg']);
+        assert.deepEqual(Buffer.from(await staged.files[0].blob.arrayBuffer()), png);
+    } finally {
+        await staged?.cleanup();
+        await fs.rmdir(root);
+    }
+});

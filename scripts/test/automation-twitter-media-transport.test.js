@@ -28,8 +28,9 @@ async function prepare(destinationKind, legacyMode, options = {}) {
         if (url.hostname === 'pbs.twimg.com') {
             seenImages.push(url.href);
             const index = Number(url.pathname.match(/photo-(\d+)/)?.[1]) - 1;
-            return { ok: true, status: 200, buffer: async () => options.sizes
-                ? Buffer.alloc(options.sizes[index], index + 1) : Buffer.from(`fixture-${url.pathname.split('/').pop()}`) };
+            return { ok: true, status: 200, headers: { get: name => name === 'content-type' ? options.imageTypes?.[index] : undefined },
+                buffer: async () => options.imageBytes?.[index] || (options.sizes
+                ? Buffer.alloc(options.sizes[index], index + 1) : Buffer.from(`fixture-${url.pathname.split('/').pop()}`)) };
         }
         if (url.hostname === 'altterx.sprink.cloud') return { text: async () => 'ok' };
         assert.equal(url.hostname, 'api.vxtwitter.com', 'unexpected network destination');
@@ -542,4 +543,26 @@ test('real SQL charges generated-image parts separately and retains unknown deli
         await assert.rejects(transport.sendStep(prepared, job, 1), { name: 'SafetyError' });
         assert.equal(posts.length, 2);
     } finally { await db.close(); }
+});
+
+test('extensionless X photos keep their image type in automated Discord uploads', async () => {
+    const imageUrls = [
+        'https://pbs.twimg.com/media/photo-1?format=jpg&name=orig',
+        'https://pbs.twimg.com/media/photo-2?name=orig',
+        'https://pbs.twimg.com/media/photo-3.png:orig',
+        'https://pbs.twimg.com/media/photo-4?format=jpeg',
+        'https://pbs.twimg.com/media/photo-5',
+    ];
+    const imageBytes = [
+        Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.from('524946460000000057454250', 'hex'),
+        Buffer.from('fixture'), Buffer.from('fixture'), Buffer.from('fixture'),
+    ];
+    for (const kind of ['dm', 'webhook']) {
+        const { prepared, seenImages } = await prepare(kind, undefined, {
+            imageUrls, imageBytes, imageTypes: [null, null, null, null, 'image/gif'],
+        });
+        assert.deepEqual(seenImages, imageUrls);
+        assert.deepEqual(prepared.payloads[0].files.map(file => file.name), ['photo-1.png', 'photo-2.webp', 'photo-3.png', 'photo-4.jpg', 'photo-5.gif']);
+        assert.deepEqual(prepared.payloads[0].files.map(file => file.data), imageBytes);
+    }
 });

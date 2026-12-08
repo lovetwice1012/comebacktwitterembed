@@ -15,6 +15,7 @@ const { pipeline } = require('node:stream/promises');
 const { lookup, isPublicAddress } = require('../autoWatch/publicDns');
 const { filetypeinfo } = require('magic-bytes.js');
 const { OverwrittenMimeTypes } = require('@discordjs/rest');
+const { describeTwitterPhoto, twitterPhotoFilename } = require('./attachmentNames');
 
 const SMALL_LIMIT = 16 * 1024 * 1024;
 const MAX_BYTES = 1024 * 1024 * 1024;
@@ -64,11 +65,11 @@ function eligible(files) {
     try {
         return files.map(file => {
             const raw = typeof file === 'string' || Buffer.isBuffer(file) ? file : file?.attachment;
-            const name = typeof file === 'object' && !Buffer.isBuffer(file) && file?.name != null
-                ? String(file.name) : typeof raw === 'string' ? path.basename(raw.split(/[?#]/, 1)[0]) : 'file.jpg';
+            const suppliedName = typeof file === 'object' && !Buffer.isBuffer(file) && file?.name != null ? String(file.name) : null;
+            const name = suppliedName ?? (typeof raw === 'string' ? path.basename(raw.split(/[?#]/, 1)[0]) : 'file.jpg');
             if (!name || /[\r\n\0]/.test(name)) throw new Error('invalid filename');
             if (Buffer.isBuffer(raw)) return { data: raw, name };
-            return { url: publicUrl(raw), name };
+            return { url: publicUrl(raw), name, twitterPhoto: describeTwitterPhoto(raw, suppliedName) };
         });
     } catch { return null; }
 }
@@ -140,13 +141,16 @@ async function prepare(files, deps = {}) {
                     await pipeline(response.body, meter, fs.createWriteStream(filename, { flags: 'wx', mode: 0o600 }), { signal: controller.signal });
                     if (!bytes || declared !== null && bytes !== declared) throw new Error('media length mismatch');
                 }
-                if (!contentType) {
+                let prefix;
+                if (!contentType || item.twitterPhoto?.needsExtension) {
                     const file = await fsp.open(filename, 'r');
-                    try { const header = Buffer.alloc(4096), { bytesRead } = await file.read(header, 0, header.length, 0); contentType = safeContentType(header.subarray(0, bytesRead)); }
+                    try { const header = Buffer.alloc(4096), { bytesRead } = await file.read(header, 0, header.length, 0); prefix = header.subarray(0, bytesRead); }
                     finally { await file.close(); }
                 }
+                const name = twitterPhotoFilename(item.twitterPhoto, prefix, contentType) || item.name;
+                if (!contentType && prefix) contentType = safeContentType(prefix);
                 const blob = await fs.openAsBlob(filename, { type: contentType });
-                return { blob, name: item.name };
+                return { blob, name };
             } catch (error) { controller.abort(); throw error; }
             finally { response?.body?.destroy?.(); agent?.destroy(); }
         });

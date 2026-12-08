@@ -8,6 +8,7 @@ const { hash } = require('./service');
 const { webhookParts } = require('./destinations');
 const { createSafety, SafetyError } = require('./safety');
 const { createRateLimiter, AutomationRateError } = require('./rate-limits');
+const { describeTwitterPhoto, twitterPhotoFilename } = require('../providers/twitter/attachmentNames');
 const FILE_LIMIT = 25 * 1024 * 1024;
 // Discord limits a multipart request as a whole. Leave room for the JSON body,
 // boundaries, per-file headers and filenames instead of filling all 25 MiB
@@ -41,7 +42,7 @@ async function publicFile(raw, redirects = 0) {
             return publicFile(new URL(response.headers.get('location'), url).href, redirects + 1);
         }
         if (!response.ok) throw failure('MEDIA_FETCH_FAILED', response.status);
-        return await response.buffer();
+        return { buffer: await response.buffer(), contentType: response.headers?.get?.('content-type') || '' };
     } finally { agent.destroy(); }
 }
 function splitText(text, size = 1900) {
@@ -335,8 +336,10 @@ function createTransport(db, destinations, client, options = {}) {
             let total = 0;
             for (const file of step.files || []) {
                 const value = typeof file === 'string' ? file : file.attachment;
-                const buffer = Buffer.isBuffer(value) ? value : typeof value === 'string' && /^https:\/\//.test(value) ? await publicFile(value) : null;
-                if (!buffer) throw failure('UNSUPPORTED_ATTACHMENT');
+                const media = Buffer.isBuffer(value) ? { buffer: value, contentType: '' }
+                    : typeof value === 'string' && /^https:\/\//.test(value) ? await publicFile(value) : null;
+                if (!media?.buffer) throw failure('UNSUPPORTED_ATTACHMENT');
+                const { buffer, contentType } = media;
                 const budget = splitTwitterExpanded || linkFallbackImages ? TWITTER_ATTACHMENT_BUDGET : FILE_LIMIT;
                 if (buffer.length > budget) throw failure('ATTACHMENT_LIMIT');
                 let files = groups.at(-1);
@@ -347,7 +350,9 @@ function createTransport(db, destinations, client, options = {}) {
                 total += buffer.length;
                 // Keep the original index stable across size-based subparts.
                 const fileIndex = groups.reduce((count, group) => count + group.length, 0);
-                files.push({ attachment: buffer, name: typeof file === 'object' && file.name ? String(file.name).replace(/[\\/\r\n]/g, '_').slice(0, 120) : `attachment-${fileIndex}.bin` });
+                const suppliedName = typeof file === 'object' && file.name ? String(file.name).replace(/[\\/\r\n]/g, '_').slice(0, 120) : null;
+                const photo = describeTwitterPhoto(value, suppliedName);
+                files.push({ attachment: buffer, name: twitterPhotoFilename(photo, buffer, contentType) || suppliedName || `attachment-${fileIndex}.bin` });
             }
             const target = /** @type {any} */ ({ client });
             const { normalExpansion, detailsOnLastPart, ...discordStep } = step;
