@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node index.js",
     "start:node": "node index.js",
+    "start:slack": "node scripts/run-project-node.cjs scripts/run-slack-bot.cjs",
     "start:windows": "node scripts/run-project-node.cjs index.js",
     "node:project": "node scripts/run-project-node.cjs",
     "build:angelic": "node scripts/run-project-node.cjs packages/angelic-angel/node_modules/typescript/bin/tsc -p packages/angelic-angel/tsconfig.json",

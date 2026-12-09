@@ -3,21 +3,10 @@ import "server-only";
 import { readRootConfig } from "@/lib/env";
 import type { DashboardSession } from "@/lib/types";
 
-const DEFAULT_ADMIN_USER_IDS = ["796972193287503913", "933314562487386122"];
-
-function normalizeUserIds(value: unknown): string[] {
-  if (Array.isArray(value)) return value.flatMap(normalizeUserIds);
-  if (typeof value !== "string") return [];
-  return value
-    .split(/[,\s]+/)
-    .map((item) => item.trim())
-    .filter((item) => /^\d{5,32}$/.test(item));
-}
+import { dashboardAdminUserIds } from "../../src/dashboardAdminPolicy";
 
 export function getDashboardAdminUserIds() {
-  const envIds = normalizeUserIds(process.env.DASHBOARD_ADMIN_USER_IDS);
-  const configIds = normalizeUserIds(readRootConfig().dashboard?.adminUserIds);
-  return [...new Set([...DEFAULT_ADMIN_USER_IDS, ...configIds, ...envIds])];
+  return dashboardAdminUserIds(readRootConfig().dashboard?.adminUserIds, process.env.DASHBOARD_ADMIN_USER_IDS);
 }
 
 export function isDashboardAdminUserId(userId: string | null | undefined) {

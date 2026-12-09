@@ -482,8 +482,8 @@ async function prefetch(url) {
 async function extract(message, url, s, opts) {
     const prefetched = opts?.[PREFETCHED_TIKTOK];
     s = s || {};
-    const guildId = message.guild.id;
-    const guildLang = s.defaultLanguage ?? settings.defaultLanguage[guildId] ?? 'en';
+    const guildId = message.guild?.id ?? message.guildId;
+    const guildLang = s.defaultLanguage ?? settings.defaultLanguage?.[guildId] ?? 'en';
     const lang = toApiLocaleFamily(guildLang);
 
     let resolved;

@@ -1,0 +1,219 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { readSlackConfig } = require('../../src/slack/config');
+const { authorizedEvent, createSlackInbox, channelAvailable } = require('../../src/slack/events');
+const { createSlackExpansion, makeBlocks, slackText } = require('../../src/slack/expand');
+const { createSlackApi } = require('../../src/slack/api');
+const { prepareSlackFile } = require('../../src/slack/media');
+const { connectOnce, socketUrl } = require('../../src/slack/socket');
+const { extractAllUrls, loadProviders } = require('../../src/providers/_loader');
+
+const teamId = 'TTEST', appId = 'ATEST', channel = 'CTEST', actor = 'UADMIN', discordUserId = '123456789012345678';
+const tokens = { SLACK_APP_TOKEN: 'xapp-test', SLACK_BOT_TOKEN: 'xoxb-test' };
+const root = {
+    dashboard: { adminUserIds: [discordUserId] },
+    slack: { enabled: true, teamId, appId, users: { [actor]: discordUserId, UOTHER: '111111111111111111' } },
+};
+const config = readSlackConfig(root, tokens);
+const ts = '1730000000.123456';
+const eventPayload = (changes = {}, outer = {}) => ({
+    type: 'event_callback', team_id: teamId, api_app_id: appId, event_id: 'EvSAMPLE',
+    event: { type: 'message', channel_type: 'channel', channel, user: actor, ts, text: 'https://x.com/u/status/1', ...changes },
+    ...outer,
+});
+
+test('Slack access follows the dashboard admin policy and rejects foreign workspaces/apps and non-channel events', () => {
+    assert.equal(readSlackConfig({}, tokens), null);
+    assert.throws(() => readSlackConfig({ slack: root.slack }, tokens), /No mapped Slack user/);
+    assert.throws(() => readSlackConfig(root, {}), /requires app and bot tokens/);
+    assert.equal(readSlackConfig({ slack: root.slack }, { ...tokens, DASHBOARD_ADMIN_USER_IDS: discordUserId }).permitted.has(actor), true);
+    const accepted = authorizedEvent(eventPayload({ thread_ts: '1720000000.123456' }), config);
+    assert.equal(accepted.discordUserId, discordUserId);
+    assert.equal(accepted.threadTs, '1720000000.123456');
+    assert.equal(authorizedEvent(eventPayload({ channel_type: 'group', channel: 'GTEST' }), config).channel, 'GTEST');
+    for (const changes of [{ user: 'UOTHER' }, { bot_id: 'BTEST' }, { bot_profile: {} }, { subtype: 'message_changed' },
+        { channel_type: 'im', channel: 'DTEST' }, { channel_type: 'mpim', channel: 'GTEST' }, { ts: 'invalid' }, { thread_ts: 'invalid' }]) {
+        assert.equal(authorizedEvent(eventPayload(changes), config), null);
+    }
+    for (const changes of [{ team_id: 'TOTHER' }, { api_app_id: 'AOTHER' }, { event_id: 'bad' }]) {
+        assert.equal(authorizedEvent(eventPayload({}, changes), config), null);
+    }
+});
+
+test('channel membership, thread and dedupe are enforced before processing or posting', async () => {
+    const flags = { id: channel, is_member: true, is_channel: true, context_team_id: teamId };
+    for (const overrides of [{ is_member: false }, { is_archived: true }, { is_im: true }, { is_mpim: true }, { id: 'COTHER' }, { context_team_id: 'TOTHER' }]) {
+        assert.equal(await channelAvailable({ call: async () => ({ channel: { ...flags, ...overrides } }) }, channel, teamId), false);
+    }
+    assert.equal(await channelAvailable({ call: async () => ({ channel: flags }) }, channel, teamId), true);
+    let finished;
+    const done = new Promise(resolve => { finished = resolve; });
+    const processed = [];
+    const inbox = createSlackInbox(config, async event => { processed.push(event); finished(); });
+    assert.equal(inbox.accept(eventPayload({ user: 'UOTHER' })), true);
+    assert.equal(inbox.accept(eventPayload()), true);
+    assert.equal(inbox.accept(eventPayload()), true);
+    await done;
+    await inbox.close();
+    assert.equal(processed.length, 1);
+    assert.equal(processed[0].threadTs, ts);
+
+    const visited = [];
+    let checks = 0;
+    const expand = createSlackExpansion({
+        canUseChannel: async () => ++checks === 1,
+        api: { call: async () => assert.fail('bot left channel'), upload: async () => assert.fail('bot left channel') },
+        locale: 'ja',
+        extract: async () => { visited.push('extract'); return [{ content: 'rendered', files: ['https://pbs.twimg.com/media/image'] }]; },
+    });
+    await expand(processed[0]);
+    assert.deepEqual(visited, ['extract']);
+    const beforeExtract = createSlackExpansion({
+        canUseChannel: async () => false,
+        api: { call: async () => assert.fail('bot is not a member') },
+        locale: 'ja',
+        extract: async () => assert.fail('bot is not a member'),
+    });
+    await beforeExtract(processed[0]);
+});
+
+const samples = {
+    amazon: 'https://www.amazon.co.jp/dp/B0ABCDE123',
+    booth: 'https://test.booth.pm/items/1234',
+    github: 'https://github.com/example/project',
+    instagram: 'https://www.instagram.com/p/SomePost1/',
+    niconico: 'https://www.nicovideo.jp/watch/sm9',
+    pixiv: 'https://www.pixiv.net/artworks/1234',
+    spotify: 'https://open.spotify.com/track/abcdefghijklmnopqrstuv',
+    steam: 'https://store.steampowered.com/app/123/Title/',
+    tiktok: 'https://www.tiktok.com/@example/video/1234567890123456789',
+    twitch: 'https://www.twitch.tv/example',
+    twitter: 'https://x.com/example/status/1234567890123456789',
+    youtube: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+};
+
+test('Slack uses every currently registered provider and publishes to the original thread', async () => {
+    assert.deepEqual(loadProviders().map(provider => provider.id).sort(), Object.keys(samples).sort());
+    const calls = [];
+    const expand = createSlackExpansion({
+        api: { call: async (method, body) => calls.push({ method, body }) },
+        canUseChannel: async () => true, locale: 'ja',
+        extract: async match => [{ embeds: [{ title: match.provider.id, description: '<!channel> <@UADMIN>', url: match.url,
+            image: { url: 'https://assets.example/image.png' } }], deleteSource: true, suppressSourceEmbeds: true }],
+    });
+    for (const [expected, url] of Object.entries(samples)) {
+        const decorated = '<' + url + '|example>';
+        assert.equal(extractAllUrls(slackText(decorated))[0]?.provider.id, expected);
+        await expand({ text: decorated, ts, threadTs: '1720000000.123456', channel, discordUserId });
+    }
+    assert.equal(calls.length, Object.keys(samples).length);
+    for (const { method, body } of calls) {
+        assert.equal(method, 'chat.postMessage');
+        assert.equal(body.channel, channel);
+        assert.equal(body.thread_ts, '1720000000.123456');
+        assert.equal(body.mrkdwn, false);
+        assert.doesNotMatch(body.text, /<!channel>|<@UADMIN>/);
+        assert.equal(body.unfurl_links, false);
+        assert.equal(body.blocks[0].text.type, 'plain_text');
+        assert.match(body.blocks[0].text.text, /<!channel>/);
+        assert.equal(body.blocks[1].type, 'image');
+    }
+});
+
+test('marked spoilers stay hidden and a failed attachment retains only a safe public link', async () => {
+    const secret = 'https://pbs.twimg.com/media/hidden?format=png';
+    assert.deepEqual(makeBlocks({ files: [{ attachment: secret, name: 'SPOILER_hidden.png' }],
+        embeds: [{ image: { url: secret } }, { image: { url: 'https://127.0.0.1/private' } }] }), []);
+    const calls = [];
+    const visible = 'https://pbs.twimg.com/media/a-photo?format=png&name=orig';
+    const expand = createSlackExpansion({
+        api: { call: async (method, body) => calls.push([method, body]) },
+        canUseChannel: async () => true, locale: 'ja',
+        extract: async () => [{ safeTwitterMedia: true, files: [visible, { attachment: secret, spoiler: true }, 'https://bad.example/photo'] }],
+        prepareFile: async () => { throw new Error('unavailable'); },
+    });
+    await expand({ text: samples.twitter, channel, threadTs: ts });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][1].blocks[0].text.text, '<https://pbs.twimg.com/media/a-photo?format=png&amp;name=orig>');
+});
+
+test('X photo extension inference and Slack upload work without leaking credentials to the upload host', async () => {
+    const calls = [];
+    const png = Buffer.from('89504e470d0a1a0a', 'hex');
+    const file = await prepareSlackFile({ attachment: png, fallbackUrl: 'https://pbs.twimg.com/media/photo?format=jpg&name=orig' });
+    assert.equal(file.name, 'photo.png');
+    const client = createSlackApi(config, {
+        fetch: async (url, request) => {
+            calls.push({ url, request });
+            return url.startsWith('https://files.slack.com/') ? new Response('ok') :
+                Response.json({ ok: true, upload_url: 'https://files.slack.com/upload/v1/example', file_id: 'F123456' });
+        },
+    });
+    assert.deepEqual(await client.upload(file), { id: 'F123456', title: 'photo.png' });
+    assert.deepEqual(Object.fromEntries(calls[0].request.body), { filename: 'photo.png', length: String(png.length) });
+    assert.match(calls[0].request.headers.authorization, /^Bearer xoxb-/);
+    assert.equal(calls[1].request.headers.authorization, undefined);
+    assert.equal(calls[1].request.redirect, 'error');
+    assert.deepEqual(calls[1].request.body, png);
+});
+
+test('Socket Mode acknowledges accepted events, leaves a full inbox unacknowledged and shuts down', async () => {
+    assert.equal(socketUrl('wss://wss-primary.slack.com/link/?ticket=fixture').split('?')[0], 'wss://wss-primary.slack.com/link/');
+    assert.throws(() => socketUrl('wss://wss.slack.com.example.org/link/'), /Invalid Slack Socket Mode/);
+    const output = [];
+    const socket = Object.assign(new EventEmitter(), { send: (message, cb) => { output.push(JSON.parse(message)); cb(); },
+        terminate() {}, ping() {} });
+    const abort = new AbortController();
+    const pending = connectOnce('wss://wss.slack.com/link/', {
+        accept: payload => payload.ok, signal: abort.signal, createSocket: () => socket,
+    });
+    socket.emit('open');
+    socket.emit('message', Buffer.from(JSON.stringify({ envelope_id: 'accepted', type: 'events_api', payload: { ok: true } })));
+    socket.emit('message', Buffer.from(JSON.stringify({ envelope_id: 'full', type: 'events_api', payload: { ok: false } })));
+    abort.abort();
+    await pending;
+    assert.deepEqual(output, [{ envelope_id: 'accepted' }]);
+});
+
+test('the actual TikTok extractor can build a Slack preview without a Discord guild', async () => {
+    const provider = require('../../src/providers/tiktok');
+    const url = 'https://www.tiktok.com/@creator';
+    const prefetched = { resolved: { kind: 'profile', id: 'creator' },
+        data: { user: { uniqueId: 'creator', nickname: 'Creator', signature: 'Public profile' }, stats: {} } };
+    const calls = [];
+    const expand = createSlackExpansion({
+        api: { call: async (method, body) => calls.push([method, body]) },
+        canUseChannel: async () => true,
+        locale: 'ja',
+        findUrls: () => [{ url, provider: { ...provider,
+            extract: (message, target, settings) => provider.extract(message, target, settings, { [provider.prefetchOption]: prefetched }) } }],
+    });
+    await expand({ text: url, ts, threadTs: ts, channel, discordUserId });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], 'chat.postMessage');
+    assert(calls[0][1].blocks.some(block => block.text?.text.includes('Public profile')));
+});
+
+test('the file share stays inside the original thread and stops after an ambiguous write', async () => {
+    const calls = [];
+    const image = { attachment: Buffer.from('89504e470d0a1a0a', 'hex'), name: 'photo' };
+    const expand = createSlackExpansion({
+        canUseChannel: async () => true,
+        locale: 'ja',
+        api: {
+            upload: async file => ({ id: 'F123456', title: file.name }),
+            call: async (method, body) => {
+                calls.push([method, body]);
+                throw new Error('request result unknown');
+            },
+        },
+        extract: async () => [{ files: [image] }, { content: 'second Discord step' }],
+    });
+    await assert.rejects(expand({ text: samples.twitter, channel, threadTs: ts }), /result unknown/);
+    assert.deepEqual(calls, [['files.completeUploadExternal', {
+        channel_id: channel, thread_ts: ts, files: [{ id: 'F123456', title: 'photo.png' }],
+    }]]);
+});
