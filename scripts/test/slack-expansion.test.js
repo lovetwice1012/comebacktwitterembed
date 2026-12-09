@@ -3,6 +3,10 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { loadSlackRuntime, verifyIdentity } = require('../run-slack-bot.cjs');
 const { readSlackConfigs } = require('../../src/slack/config');
 const readSlackConfig = (root, env) => readSlackConfigs(root, env)[0] ?? null;
 const { authorizedEvent, createSlackInbox, channelAvailable } = require('../../src/slack/events');
@@ -19,6 +23,42 @@ const root = {
     slack: { enabled: true, teamId, appId, users: { [actor]: discordUserId, UOTHER: '111111111111111111' } },
 };
 const config = readSlackConfig(root, tokens);
+
+test('service credentials contain workspace settings and tokens without inheriting token environment variables', t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cbte-slack-credential-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const secret = path.join(dir, 'slack.json');
+    const env = { ...tokens, CBTE_SLACK_CREDENTIAL_FILE: secret };
+    const writeCredential = credentials => fs.writeFileSync(secret, JSON.stringify({ slack: root.slack, tokens: credentials }));
+    assert.throws(() => loadSlackRuntime(root, env), /Unable to read/);
+    fs.writeFileSync(secret, 'invalid-private-value');
+    assert.throws(() => loadSlackRuntime(root, env), { message: 'Unable to read the Slack service credential.' });
+    writeCredential({ shared: { appToken: 'xapp-fixture', botToken: 'xoxb-fixture' } });
+    const [loaded] = loadSlackRuntime({ dashboard: root.dashboard, slack: { enabled: false } }, env);
+    assert.equal(loaded.teamId, teamId);
+    assert.equal(loaded.appToken, 'xapp-fixture');
+    assert.equal(loaded.permitted.get(actor), discordUserId);
+    writeCredential({ shared: { appToken: 'xapp-fixture', botToken: 'xoxb-fixture\n' } });
+    assert.throws(() => loadSlackRuntime(root, env), /requires app and bot tokens/);
+    writeCredential({});
+    assert.throws(() => loadSlackRuntime(root, env), /requires app and bot tokens/);
+});
+
+test('bot identity can recover a transient error without logging the upstream response', async () => {
+    const controller = new AbortController();
+    const warnings = [];
+    const identity = { team_id: teamId, bot_id: 'BTEST', user_id: 'UBOT' };
+    let calls = 0;
+    const api = { async call() {
+        if (++calls === 1) throw new Error('private upstream diagnostic');
+        return identity;
+    } };
+    assert.equal(await verifyIdentity(api, teamId, controller.signal, message => warnings.push(message)), identity);
+    assert.deepEqual(warnings, ['Slack bot authentication will retry.']);
+    await assert.rejects(verifyIdentity(api, 'TOTHER', controller.signal, () => {}), /unexpected workspace/);
+    controller.abort();
+    assert.equal(await verifyIdentity(api, teamId, controller.signal, () => {}), null);
+});
 const ts = '1730000000.123456';
 const eventPayload = (changes = {}, outer = {}) => ({
     type: 'event_callback', team_id: teamId, api_app_id: appId, event_id: 'EvSAMPLE',

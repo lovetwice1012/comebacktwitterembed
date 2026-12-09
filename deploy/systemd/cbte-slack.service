@@ -1,0 +1,24 @@
+[Unit]
+Description=CBTE Slack link expansion
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=cbte-slack
+Group=cbte-slack
+WorkingDirectory=/opt/cbte-slack/current
+Environment=CBTE_SLACK_CREDENTIAL_FILE=/etc/cbte-slack/slack.json
+ExecStart=/usr/local/bin/node /opt/cbte-slack/current/scripts/run-slack-bot.cjs
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=30s
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+LimitCORE=0
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

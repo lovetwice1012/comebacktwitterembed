@@ -12,8 +12,8 @@ function socketUrl(value) {
 
 class SlackAppMismatchError extends Error {}
 
-/** @param {string} url @param {{ accept: (payload: unknown) => boolean, appId?: string, signal?: AbortSignal, createSocket: (url: string) => WebSocket }} options */
-function connectOnce(url, { accept, appId, signal, createSocket }) {
+/** @param {string} url @param {{ accept: (payload: unknown) => boolean, appId?: string, signal?: AbortSignal, createSocket: (url: string) => WebSocket, onReady?: () => void }} options */
+function connectOnce(url, { accept, appId, signal, createSocket, onReady }) {
     if (signal?.aborted) return Promise.resolve();
     return new Promise((resolve, reject) => {
         const socket = createSocket(url);
@@ -37,7 +37,10 @@ function connectOnce(url, { accept, appId, signal, createSocket }) {
         }
         function onAbort() { done(); }
         signal?.addEventListener('abort', onAbort, { once: true });
-        socket.on('open', () => { opened = true; });
+        socket.on('open', () => {
+            opened = true;
+            if (!appId) onReady?.();
+        });
         socket.on('pong', () => { answered = true; });
         socket.on('error', () => done(new Error('Slack Socket Mode connection failed')));
         socket.on('close', () => done(opened ? undefined : new Error('Slack Socket Mode could not connect')));
@@ -52,6 +55,7 @@ function connectOnce(url, { accept, appId, signal, createSocket }) {
                     done(new SlackAppMismatchError('Slack Socket Mode was opened with the wrong app token.'));
                     return;
                 }
+                if (!admitted) onReady?.();
                 admitted = true;
                 clearTimeout(helloTimeout);
             }
@@ -71,15 +75,18 @@ function connectOnce(url, { accept, appId, signal, createSocket }) {
 }
 
 /** @param {{ api: ReturnType<import("./api").createSlackApi>, accept: (payload: unknown) => boolean, appId?: string, signal?: AbortSignal,
- * warn?: (message: string) => void, createSocket?: (url: string) => WebSocket }} options */
+ * warn?: (message: string) => void, createSocket?: (url: string) => WebSocket, onReady?: () => void }} options */
 async function runSlackSocket({ api, accept, appId, signal, warn = (_message) => {},
+    onReady,
     createSocket = url => new WebSocket(url, { handshakeTimeout: 10000, maxPayload: 512 * 1024, perMessageDeflate: false }) }) {
     let backoff = 1000;
     while (!signal?.aborted) {
         try {
             const connection = await api.call('apps.connections.open');
-            await connectOnce(socketUrl(connection.url), { accept, appId, signal, createSocket });
-            backoff = 1000;
+            await connectOnce(socketUrl(connection.url), { accept, appId, signal, createSocket, onReady: () => {
+                backoff = 1000;
+                onReady?.();
+            } });
         } catch (error) {
             if (signal?.aborted) break;
             if (error instanceof SlackAppMismatchError) throw error;

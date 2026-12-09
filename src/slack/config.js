@@ -26,10 +26,13 @@ function usesSlackUnfurl(rawUrl, domains) {
     return [...domains].some(domain => url.hostname === domain || url.hostname.endsWith('.' + domain));
 }
 
-function readApp(app, providerId, common, env) {
+function readApp(app, providerId, common, env, credentials) {
     const prefix = providerId ? 'SLACK_' + providerId.toUpperCase() : 'SLACK';
-    const appToken = env[prefix + '_APP_TOKEN'], botToken = env[prefix + '_BOT_TOKEN'];
-    if (!appToken?.startsWith('xapp-') || !botToken?.startsWith('xoxb-') || !appId.test(app?.appId)) {
+    const privateApp = credentials?.[providerId || 'shared'];
+    const appToken = credentials ? privateApp?.appToken : env[prefix + '_APP_TOKEN'];
+    const botToken = credentials ? privateApp?.botToken : env[prefix + '_BOT_TOKEN'];
+    if (typeof appToken !== 'string' || !/^xapp-[A-Za-z0-9-]+$/.test(appToken)
+        || typeof botToken !== 'string' || !/^xoxb-[A-Za-z0-9-]+$/.test(botToken) || !appId.test(app?.appId)) {
         throw new Error('Slack expansion requires app and bot tokens and an app ID for ' + (providerId || 'the shared app') + '.');
     }
     return { ...common, providerId, appId: app.appId, appToken, botToken, unfurlDomains: readUnfurlDomains(app.unfurlDomains) };
@@ -50,7 +53,7 @@ function validateDistinctApps(apps) {
     }
 }
 
-function readSlackConfigs(root = {}, env = process.env) {
+function readSlackConfigs(root = {}, env = process.env, credentials) {
     const slack = root.slack;
     if (slack?.enabled !== true) return [];
     if (!teamId.test(slack.teamId) || !slack.users || typeof slack.users !== 'object' || Array.isArray(slack.users)) {
@@ -64,7 +67,7 @@ function readSlackConfigs(root = {}, env = process.env) {
     const permitted = new Map(entries.filter(([_slackId, discordId]) => admins.has(String(discordId))));
     if (!permitted.size) throw new Error('No mapped Slack user has dashboard administrator access.');
     const common = { teamId: slack.teamId, permitted, locale: slack.locale === 'en' ? 'en' : 'ja' };
-    if (slack.apps === undefined) return [readApp(slack, null, common, env)];
+    if (slack.apps === undefined) return [readApp(slack, null, common, env, credentials)];
     if (!slack.apps || typeof slack.apps !== 'object' || Array.isArray(slack.apps) || !Object.keys(slack.apps).length) {
         throw new Error('Configure at least one Slack site app in slack.apps.');
     }
@@ -72,7 +75,7 @@ function readSlackConfigs(root = {}, env = process.env) {
     const registered = new Set(require('../providers/_loader').loadProviders().map(provider => provider.id));
     const apps = Object.entries(slack.apps).map(([providerId, app]) => {
         if (!registered.has(providerId)) throw new Error('Slack site apps must use an existing provider ID.');
-        return readApp(app, providerId, common, env);
+        return readApp(app, providerId, common, env, credentials);
     });
     validateDistinctApps(apps);
     return apps;

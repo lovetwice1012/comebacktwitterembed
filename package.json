@@ -45,6 +45,7 @@
     "fflate": "^0.8.3",
     "jpeg-js": "^0.4.4",
     "luxon": "^3.7.2",
+    "magic-bytes.js": "^1.13.0",
     "mysql": "^2.18.1",
     "naughty-words": "1.2.0",
     "node-fetch": "^2.7.0",

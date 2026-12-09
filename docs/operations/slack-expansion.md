@@ -39,6 +39,13 @@ Slackアプリをサイトごとに作り、使いたいアプリだけをチャ
 
 `npm run start:slack` で登録したアプリが同じプロセスに接続する。対応表やアプリ設定を変更したときはプロセスを再起動する。アプリIDがソケット接続と一致することを確認してからイベントを処理する。従来の単一アプリ構成から切り替える場合は、従来の `slack.appId` と `slack.unfurlDomains` を外し、アプリごとの設定を `slack.apps` に移す。
 
+## 本番への反映と切り戻し
+
+1. Node.js と依存ライブラリを配置したリリースを用意し、`/opt/cbte-slack/current` をそのリリースに向ける。`config.json` にはプロバイダーの実行に必要な設定とダッシュボードと同じ管理者設定を配置する。環境変数で追加した管理者を紐づける場合は、Slackサービスにも同じ管理者一覧を設定する。
+2. `cbte-slack` の専用ユーザーとグループを作る。`/etc/cbte-slack/slack.json` に上記 `slack` オブジェクトを格納し、同じファイルの `tokens` オブジェクトに `tokens.<プロバイダーID>.appToken` と `tokens.<プロバイダーID>.botToken` を格納する。単一アプリ設定のキーは `tokens.shared`。ディレクトリとファイルは `root:cbte-slack` が所有し、モードはそれぞれ `0750` と `0640`。ワークスペース名は設定に不要。
+3. `deploy/systemd/cbte-slack.service` を systemd に登録し、`systemctl daemon-reload`、`systemctl enable --now cbte-slack.service` を実行する。サービスには資格情報ファイルのパスを渡す。運用中は `journalctl -u cbte-slack.service -b` の `Socket Mode connected.` を対象アプリごとに確認する。
+4. ロールバックは `systemctl stop cbte-slack.service` で受信を止め、`/opt/cbte-slack/current` のリンクと対応する資格情報を直前の版に戻してから再起動する。初回の取り消しはサービスを停止して自動起動を解除する。Discord Botとダッシュボードは独立したサービスで動く。
+
 ## サイト別の登録候補
 
 | アプリキー | App unfurl domains の候補 |
