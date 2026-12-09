@@ -25,7 +25,7 @@ async function main() {
     const identity = await api.call('auth.test');
     if (identity.team_id !== config.teamId || !identity.bot_id) throw new Error('Slack bot token has an unexpected workspace or identity.');
     const canUseChannel = channel => channelAvailable(api, channel, config.teamId);
-    const inbox = createSlackInbox(config, createSlackExpansion({ api, locale: config.locale, canUseChannel, signal, warn }), warn);
+    const inbox = createSlackInbox(config, createSlackExpansion({ api, locale: config.locale, unfurlDomains: config.unfurlDomains, canUseChannel, signal, warn }), warn);
     try {
         console.info('[Slack] Starting Socket Mode.');
         await runSlackSocket({ api, accept: inbox.accept, signal, warn });

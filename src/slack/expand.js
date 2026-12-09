@@ -5,7 +5,9 @@ const { PROVIDER_DEFAULTS } = require('../providers/_provider_settings');
 const telemetry = require('../adminSupport/telemetry');
 const { runBoundedFetches } = require('../automation/fetch-budget');
 const { validateTwitterMediaUrl } = require('../providers/twitter/safeMedia');
+const { describeTwitterPhoto } = require('../providers/twitter/attachmentNames');
 const { mediaUrl, fileSpec, prepareSlackFile } = require('./media');
+const { usesSlackUnfurl } = require('./config');
 
 function slackText(text) {
     return text.replace(/<(https?:\/\/[^>|]+)(?:\|[^>]*)?>/gi, '$1')
@@ -97,11 +99,32 @@ function mayShowFallback(step, value) {
     catch { return false; }
 }
 
+function makeUnfurlBlocks(steps) {
+    const blocks = [];
+    for (const step of steps) {
+        blocks.push(...makeBlocks(step));
+        for (const entry of step.files || []) {
+            const file = fileSpec(entry);
+            if (!file) continue;
+            if (typeof file.value !== 'string' || !file.url || file.url.href.length > 3000) return null;
+            if (step.safeTwitterMedia) {
+                try { validateTwitterMediaUrl(file.url.href, 'photo'); }
+                catch { return null; }
+            } else if (!describeTwitterPhoto(file.url.href) && !/\.(?:jpe?g|png|gif|webp|avif)$/i.test(file.name)) {
+                return null;
+            }
+            blocks.push({ type: 'image', image_url: file.url.href, alt_text: file.name.slice(0, 100) || 'Image' });
+        }
+        if (blocks.length > 45) return null;
+    }
+    return blocks;
+}
+
 /** @param {{ api: ReturnType<import("./api").createSlackApi>, locale: string, signal?: AbortSignal,
  * canUseChannel: (channel: string) => Promise<boolean>, warn?: (message: string) => void,
- * findUrls?: typeof extractAllUrls, extract?: typeof extractSteps, prepareFile?: typeof prepareSlackFile }} options */
+ * findUrls?: typeof extractAllUrls, extract?: typeof extractSteps, prepareFile?: typeof prepareSlackFile, unfurlDomains?: Set<string> }} options */
 function createSlackExpansion({ api, locale, signal, canUseChannel, warn = (_message) => {},
-    findUrls = extractAllUrls, extract = extractSteps, prepareFile = prepareSlackFile }) {
+    findUrls = extractAllUrls, extract = extractSteps, prepareFile = prepareSlackFile, unfurlDomains = new Set() }) {
     async function publishStep(event, step) {
         if (!await canUseChannel(event.channel)) return false;
         const uploaded = [], fallbackLinks = [];
@@ -137,20 +160,53 @@ function createSlackExpansion({ api, locale, signal, canUseChannel, warn = (_mes
         return true;
     }
 
-    return async function expand(event) {
-        const urls = findUrls(slackText(event.text)).slice(0, 5);
-        if (!urls.length || !await canUseChannel(event.channel)) return;
-        for (const match of urls) {
+    async function readSteps(match, event) {
+        signal?.throwIfAborted();
+        try { return await extract(match, event, locale); }
+        catch {
             signal?.throwIfAborted();
-            let steps;
-            try { steps = await extract(match, event, locale); }
-            catch {
-                warn('Slack provider expansion failed: ' + match.provider.id);
-                continue;
-            }
-            // A failed or ambiguous post is never retried. Stop its continuations.
-            for (const step of steps) if (!await publishStep(event, step)) return;
+            warn('Slack provider expansion failed: ' + match.provider.id);
+            return [];
         }
+    }
+
+    async function publishThread(event, steps) {
+        // A failed or ambiguous post is never retried. Stop its continuations.
+        for (const step of steps) if (!await publishStep(event, step)) return false;
+        return true;
+    }
+
+    async function publishUnfurls(event) {
+        if (!await canUseChannel(event.channel)) return;
+        const unfurls = {}, threads = [];
+        for (const url of event.urls) {
+            if (!usesSlackUnfurl(url, unfurlDomains)) continue;
+            // Use the exact link received from Slack as the unfurl key even if
+            // the provider matcher removes query parameters for extraction.
+            const match = findUrls(url).find(candidate => url.startsWith(candidate.url));
+            if (!match) continue;
+            const steps = await readSteps(match, event);
+            const blocks = makeUnfurlBlocks(steps);
+            if (!blocks) {
+                if (!event.refresh) threads.push(steps);
+            } else if (blocks.length) {
+                unfurls[url] = { blocks };
+            }
+        }
+        if (Object.keys(unfurls).length) {
+            if (!await canUseChannel(event.channel)) return;
+            await api.call('chat.unfurl', { channel: event.channel, ts: event.ts, unfurls });
+        }
+        for (const steps of threads) if (!await publishThread(event, steps)) return;
+    }
+
+    return async function expand(event) {
+        if (event.urls) return publishUnfurls(event);
+        // Slack delivers both message and link_shared for a registered URL.
+        // Only link_shared owns that URL so it cannot also receive a reply.
+        const urls = findUrls(slackText(event.text)).filter(match => !usesSlackUnfurl(match.url, unfurlDomains)).slice(0, 5);
+        if (!urls.length || !await canUseChannel(event.channel)) return;
+        for (const match of urls) if (!await publishThread(event, await readSteps(match, event))) return;
     };
 }
 

@@ -12,9 +12,9 @@ function requestSignal(signal, timeout) {
 function createSlackApi(config, { fetch = globalThis.fetch, signal } = {}) {
     async function call(method, payload = {}) {
         const appLevel = method === 'apps.connections.open';
-        const form = appLevel || method === 'files.getUploadURLExternal';
+        const form = appLevel || method === 'files.getUploadURLExternal' || method === 'chat.unfurl';
         const parameters = new URLSearchParams();
-        if (form) for (const [key, value] of Object.entries(payload)) parameters.append(key, String(value));
+        if (form) for (const [key, value] of Object.entries(payload)) parameters.append(key, typeof value === 'object' ? JSON.stringify(value) : String(value));
         for (let attempt = 0; attempt < 2; attempt++) {
             const response = await fetch('https://slack.com/api/' + method, {
                 method: 'POST',

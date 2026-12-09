@@ -217,3 +217,90 @@ test('the file share stays inside the original thread and stops after an ambiguo
         channel_id: channel, thread_ts: ts, files: [{ id: 'F123456', title: 'photo.png' }],
     }]]);
 });
+
+const inlineConfig = readSlackConfig({ ...root, slack: { ...root.slack, unfurlDomains: ['x.com', 'twitter.com'] } }, tokens);
+const xLink = samples.twitter + '?s=20&utm_source=fixture';
+const xImage = 'https://pbs.twimg.com/media/no-extension?format=webp&name=orig';
+const postedUnfurl = (changes = {}) => ({
+    ...eventPayload(),
+    event: { type: 'link_shared', user: actor, channel, source: 'conversations_history', is_bot_user_member: true,
+        message_ts: ts, links: [{ url: xLink }], ...changes },
+});
+
+test('unfurl domains must match Slack app registration limits', () => {
+    assert.throws(() => readSlackConfig({ ...root, slack: { ...root.slack, unfurlDomains: ['https://x.com'] } }, tokens), /must be hostnames/);
+    const six = ['x.com', 'twitter.com', 'github.com', 'youtube.com', 'pixiv.net', 'nicovideo.jp'];
+    assert.throws(() => readSlackConfig({ ...root, slack: { ...root.slack, unfurlDomains: six } }, tokens), /up to five/);
+});
+
+test('only an authorized posted link_shared in an added channel can request an unfurl', () => {
+    for (const changes of [
+        { source: 'composer' }, { user: 'UOTHER' }, { is_bot_user_member: false },
+        { channel: 'DPRIVATE' }, { message_ts: 'composer' }, { links: [{ url: 'https://notx.com/u/status/1' }] },
+    ]) assert.equal(authorizedEvent(postedUnfurl(changes), inlineConfig), null);
+    assert.equal(authorizedEvent(postedUnfurl(), config), null);
+    const event = authorizedEvent(postedUnfurl(), inlineConfig);
+    assert.equal(event.ts, ts);
+    const enterprise = authorizedEvent(postedUnfurl({ source: undefined, message_ts: '1730000000.123' }), inlineConfig);
+    assert.equal(enterprise.ts, '1730000000.123');
+    assert.deepEqual(event.urls, [xLink]);
+});
+
+test('registered links unfurl once on the original post and other sites still use the thread', async () => {
+    const calls = [], extracted = [];
+    const expand = createSlackExpansion({
+        api: { call: async (method, body) => calls.push([method, body]), upload: async () => assert.fail('public photo uses Block Kit') },
+        canUseChannel: async () => true, locale: 'ja', unfurlDomains: inlineConfig.unfurlDomains,
+        extract: async match => {
+            extracted.push(match.url);
+            return [{ content: match.provider.id, ...(match.provider.id === 'twitter' ? { safeTwitterMedia: true, files: [xImage] } : {}) }];
+        },
+    });
+    const message = authorizedEvent(eventPayload({ text: '<' + xLink + '|X> ' + samples.github }), inlineConfig);
+    const link = authorizedEvent(postedUnfurl(), inlineConfig);
+    await expand(message);
+    await expand(link);
+    assert.deepEqual(calls.map(([method]) => method), ['chat.postMessage', 'chat.unfurl']);
+    assert.deepEqual(extracted, [samples.github, xLink]);
+    const body = calls.at(-1)[1];
+    assert.equal(body.ts, ts);
+    assert.equal(body.channel, channel);
+    assert.deepEqual(Object.keys(body.unfurls), [xLink]);
+    assert.equal(body.unfurls[xLink].blocks[1].image_url, xImage);
+});
+
+test('an uploaded file uses the parent thread and a refresh does not send the same file again', async () => {
+    const calls = [];
+    const uploaded = [];
+    const expand = createSlackExpansion({
+        api: { call: async (method, body) => calls.push([method, body]), upload: async file => { uploaded.push(file); return { id: 'F1234', title: file.name }; } },
+        canUseChannel: async () => true, locale: 'ja', unfurlDomains: inlineConfig.unfurlDomains,
+        extract: async () => [{ files: [{ attachment: Buffer.from('89504e470d0a1a0a', 'hex'), name: 'attachment' }] }],
+    });
+    await expand(authorizedEvent(postedUnfurl({ thread_ts: '1720000000.123456' }), inlineConfig));
+    await expand(authorizedEvent(postedUnfurl({ thread_ts: '1720000000.123456', is_unfurl_refresh: true }), inlineConfig));
+    assert.equal(uploaded.length, 1);
+    assert.deepEqual(calls, [['files.completeUploadExternal', { channel_id: channel, thread_ts: '1720000000.123456',
+        files: [{ id: 'F1234', title: 'attachment.png' }] }]]);
+});
+
+test('Slack API encodes the URL-keyed unfurls object in form data', async () => {
+    const api = createSlackApi(inlineConfig, { fetch: async (url, options) => {
+        assert.equal(url, 'https://slack.com/api/chat.unfurl');
+        assert.equal(options.headers['content-type'], 'application/x-www-form-urlencoded');
+        assert.deepEqual(JSON.parse(options.body.get('unfurls')), { [xLink]: { blocks: [] } });
+        return Response.json({ ok: true });
+    } });
+    await api.call('chat.unfurl', { channel, ts, unfurls: { [xLink]: { blocks: [] } } });
+});
+
+test('unfurl is skipped when the bot leaves before publication', async () => {
+    let checks = 0;
+    const expand = createSlackExpansion({
+        api: { call: async () => assert.fail('bot is no longer in the channel') },
+        canUseChannel: async () => ++checks === 1, locale: 'ja', unfurlDomains: inlineConfig.unfurlDomains,
+        extract: async () => [{ content: 'rendered' }],
+    });
+    await expand(authorizedEvent(postedUnfurl(), inlineConfig));
+    assert.equal(checks, 2);
+});
