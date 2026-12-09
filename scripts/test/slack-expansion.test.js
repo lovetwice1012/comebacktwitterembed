@@ -84,6 +84,21 @@ test('Slack access follows the dashboard admin policy and rejects foreign worksp
     }
 });
 
+test('the channel membership check uses Slack’s GET API with the Bot token in the header', async () => {
+    let isMember = true;
+    const api = createSlackApi(config, { fetch: async (url, request) => {
+        assert.equal(url, 'https://slack.com/api/conversations.info?channel=' + channel);
+        assert.equal(request.method, 'GET');
+        assert.equal(request.body, undefined);
+        assert.deepEqual(request.headers, { authorization: 'Bearer ' + tokens.SLACK_BOT_TOKEN });
+        assert.equal(request.redirect, 'error');
+        return Response.json({ ok: true, channel: { id: channel, is_member: isMember, is_channel: true, context_team_id: teamId } });
+    } });
+    assert.equal(await channelAvailable(api, channel, teamId), true);
+    isMember = false;
+    assert.equal(await channelAvailable(api, channel, teamId), false);
+});
+
 test('channel membership, thread and dedupe are enforced before processing or posting', async () => {
     const flags = { id: channel, is_member: true, is_channel: true, context_team_id: teamId };
     for (const overrides of [{ is_member: false }, { is_archived: true }, { is_im: true }, { is_mpim: true }, { id: 'COTHER' }, { context_team_id: 'TOTHER' }]) {

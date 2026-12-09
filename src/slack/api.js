@@ -12,17 +12,22 @@ function requestSignal(signal, timeout) {
 function createSlackApi(config, { fetch = globalThis.fetch, signal } = {}) {
     async function call(method, payload = {}) {
         const appLevel = method === 'apps.connections.open';
+        const readConversation = method === 'conversations.info';
         const form = appLevel || method === 'files.getUploadURLExternal' || method === 'chat.unfurl';
         const parameters = new URLSearchParams();
-        if (form) for (const [key, value] of Object.entries(payload)) parameters.append(key, typeof value === 'object' ? JSON.stringify(value) : String(value));
+        if (readConversation || form) {
+            for (const [key, value] of Object.entries(payload)) {
+                parameters.append(key, typeof value === 'object' ? JSON.stringify(value) : String(value));
+            }
+        }
+        const endpoint = 'https://slack.com/api/' + method + (readConversation ? '?' + parameters : '');
+        const headers = { authorization: 'Bearer ' + (appLevel ? config.appToken : config.botToken) };
+        if (!readConversation) headers['content-type'] = form ? 'application/x-www-form-urlencoded' : 'application/json';
         for (let attempt = 0; attempt < 2; attempt++) {
-            const response = await fetch('https://slack.com/api/' + method, {
-                method: 'POST',
-                headers: {
-                    authorization: 'Bearer ' + (appLevel ? config.appToken : config.botToken),
-                    'content-type': form ? 'application/x-www-form-urlencoded' : 'application/json',
-                },
-                body: form ? parameters : JSON.stringify(payload),
+            const response = await fetch(endpoint, {
+                method: readConversation ? 'GET' : 'POST',
+                headers,
+                body: readConversation ? undefined : form ? parameters : JSON.stringify(payload),
                 redirect: 'error',
                 signal: requestSignal(signal, 8000),
             });
