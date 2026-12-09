@@ -3,7 +3,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
-const { readSlackConfig } = require('../../src/slack/config');
+const { readSlackConfigs } = require('../../src/slack/config');
+const readSlackConfig = (root, env) => readSlackConfigs(root, env)[0] ?? null;
 const { authorizedEvent, createSlackInbox, channelAvailable } = require('../../src/slack/events');
 const { createSlackExpansion, makeBlocks, slackText } = require('../../src/slack/expand');
 const { createSlackApi } = require('../../src/slack/api');
@@ -303,4 +304,122 @@ test('unfurl is skipped when the bot leaves before publication', async () => {
     });
     await expand(authorizedEvent(postedUnfurl(), inlineConfig));
     assert.equal(checks, 2);
+});
+
+const siteAppSettings = {
+    twitter: { appId: 'AXSITE', unfurlDomains: ['x.com'] },
+    github: { appId: 'AGITHUBSITE' },
+};
+const siteTokens = {
+    SLACK_TWITTER_APP_TOKEN: 'xapp-twitter',
+    SLACK_TWITTER_BOT_TOKEN: 'xoxb-twitter',
+    SLACK_GITHUB_APP_TOKEN: 'xapp-github',
+    SLACK_GITHUB_BOT_TOKEN: 'xoxb-github',
+};
+const siteRoot = apps => ({ ...root, slack: { enabled: true, teamId, users: root.slack.users, apps } });
+
+test('site configuration loads all providers independently and rejects duplicate credentials or domains', () => {
+    const ids = loadProviders().map(provider => provider.id);
+    const allApps = Object.fromEntries(ids.map((id, index) => [id, { appId: 'ASITE' + index }]));
+    const allTokens = Object.fromEntries(ids.flatMap(id => [
+        ['SLACK_' + id.toUpperCase() + '_APP_TOKEN', 'xapp-' + id],
+        ['SLACK_' + id.toUpperCase() + '_BOT_TOKEN', 'xoxb-' + id],
+    ]));
+    const apps = readSlackConfigs(siteRoot(allApps), allTokens);
+    assert.deepEqual(apps.map(app => app.providerId), ids);
+    assert(apps.every(app => app.permitted.has(actor) && !app.permitted.has('UOTHER')));
+    assert.equal(readSlackConfigs({}, allTokens).length, 0);
+    assert.throws(() => readSlackConfigs(siteRoot({ unknown: siteAppSettings.twitter }), allTokens), /existing provider ID/);
+    assert.throws(() => readSlackConfigs(siteRoot({ ...siteAppSettings, github: { appId: siteAppSettings.twitter.appId } }), siteTokens), /own app ID and tokens/);
+    assert.throws(() => readSlackConfigs(siteRoot(siteAppSettings), { ...siteTokens, SLACK_GITHUB_BOT_TOKEN: siteTokens.SLACK_TWITTER_BOT_TOKEN }), /own app ID and tokens/);
+    assert.throws(() => readSlackConfigs(siteRoot({ ...siteAppSettings, github: { ...siteAppSettings.github, unfurlDomains: ['www.x.com'] } }), siteTokens), /must not overlap/);
+    assert.throws(() => readSlackConfigs({ ...root, slack: { ...root.slack, apps: siteAppSettings } }, siteTokens), /own app IDs/);
+});
+
+test('each app expands only its site in the channels where that bot was invited', async () => {
+    const entries = readSlackConfigs(siteRoot(siteAppSettings), siteTokens);
+    const posted = [];
+    const runs = entries.map(config => ({
+        config,
+        expand: createSlackExpansion({
+            api: { call: async (method, body) => posted.push({ provider: config.providerId, method, body }) },
+            canUseChannel: async slackChannel => slackChannel === (config.providerId === 'twitter' ? 'CTWITTER' : 'CGITHUB'),
+            locale: 'ja', providerId: config.providerId, unfurlDomains: config.unfurlDomains,
+            extract: async match => [{ content: match.provider.id }],
+        }),
+    }));
+    const text = [xLink, 'https://twitter.com/example/status/123', samples.github].join(' ');
+    for (const { config, expand } of runs) {
+        for (const slackChannel of ['CTWITTER', 'CGITHUB']) {
+            const event = authorizedEvent(eventPayload({ channel: slackChannel, text }, { api_app_id: config.appId }), config);
+            assert(event);
+            await expand(event);
+        }
+    }
+    assert.deepEqual(posted.map(({ provider, body }) => [provider, body.channel, body.blocks[0].text.text]), [
+        ['twitter', 'CTWITTER', 'twitter'], ['github', 'CGITHUB', 'github'],
+    ]);
+    const twitter = runs[0];
+    const event = authorizedEvent({ ...postedUnfurl({ channel: 'CTWITTER' }), api_app_id: twitter.config.appId }, twitter.config);
+    assert(event);
+    await twitter.expand(event);
+    assert.equal(posted.at(-1).method, 'chat.unfurl');
+    assert.deepEqual(Object.keys(posted.at(-1).body.unfurls), [xLink]);
+    const outside = authorizedEvent({ ...postedUnfurl({ channel: 'CGITHUB', is_bot_user_member: false }), api_app_id: twitter.config.appId }, twitter.config);
+    assert.equal(outside, null);
+});
+
+test('Amazon uses its own Bot for registered previews and for other supported regional domains', async () => {
+    const [app] = readSlackConfigs(siteRoot({
+        amazon: { appId: 'AAMAZON', unfurlDomains: ['amazon.co.jp', 'amazon.com', 'amzn.to', 'a.co', 'primevideo.com'] },
+    }), { SLACK_AMAZON_APP_TOKEN: 'xapp-amazon', SLACK_AMAZON_BOT_TOKEN: 'xoxb-amazon' });
+    const calls = [];
+    const expand = createSlackExpansion({
+        api: { call: async (method, body) => calls.push([method, body]) },
+        canUseChannel: async () => true,
+        locale: 'ja', providerId: app.providerId, unfurlDomains: app.unfurlDomains,
+        extract: async match => [{ content: match.url }],
+    });
+    const foreign = 'https://www.amazon.de/dp/B0ABCDE123';
+    const text = [samples.amazon, foreign, samples.youtube].join(' ');
+    await expand(authorizedEvent(eventPayload({ text }, { api_app_id: app.appId }), app));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], 'chat.postMessage');
+    assert.equal(calls[0][1].text, foreign);
+    await expand(authorizedEvent({ ...postedUnfurl({ links: [{ url: samples.amazon }] }), api_app_id: app.appId }, app));
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1][0], 'chat.unfurl');
+    assert.deepEqual(Object.keys(calls[1][1].unfurls), [samples.amazon]);
+});
+
+test('an event explicitly authorized for a different bot is rejected', () => {
+    const app = { ...config, botUserId: 'UPOSTINGBOT' };
+    assert.equal(authorizedEvent(eventPayload({}, { authorizations: [{ is_bot: true, user_id: 'UOTHERBOT' }] }), app), null);
+    assert(authorizedEvent(eventPayload({}, { authorizations: [{ is_bot: true, user_id: 'UPOSTINGBOT' }] }), app));
+    assert(authorizedEvent(eventPayload({}, { authorizations: [{ is_bot: false, user_id: actor }] }), app));
+});
+
+test('a site socket admits events only after Slack confirms the configured app ID', async () => {
+    const frame = (socket, payload) => socket.emit('message', Buffer.from(JSON.stringify(payload)));
+    const envelope = { envelope_id: 'fixture', type: 'events_api', payload: { ok: true } };
+    const mockSocket = () => Object.assign(new EventEmitter(), { send(_message, done) { done(); }, terminate() {}, ping() {} });
+    const calls = [];
+    const wrong = mockSocket();
+    const wrongResult = connectOnce('wss://wss.slack.com/link/', {
+        accept: payload => { calls.push(payload); return true; }, appId: 'AXSITE', createSocket: () => wrong,
+    });
+    frame(wrong, envelope);
+    frame(wrong, { type: 'hello', connection_info: { app_id: 'AGITHUBSITE' } });
+    await assert.rejects(wrongResult, /wrong app token/);
+    assert.equal(calls.length, 0);
+    const correct = mockSocket();
+    const abort = new AbortController();
+    const correctResult = connectOnce('wss://wss.slack.com/link/', {
+        accept: payload => { calls.push(payload); return true; }, appId: 'AXSITE', signal: abort.signal, createSocket: () => correct,
+    });
+    frame(correct, { type: 'hello', connection_info: { app_id: 'AXSITE' } });
+    frame(correct, envelope);
+    abort.abort();
+    await correctResult;
+    assert.deepEqual(calls, [envelope.payload]);
 });

@@ -1,42 +1,65 @@
 # Slackのリンク展開
 
-Slackのアプリを招待した公開・非公開チャンネルで、管理ダッシュボードの管理者が投稿した対応URLを展開する。展開元は既存のプロバイダーレジストリに登録された12サイト。本文・画像・添付・リンクをSlack向けに組み立て、返信は元のチャンネル内から閲覧できる。Xの添付では元のダウンロードURLを維持し、拡張子がない画像は実データや形式指定を使って命名する。
+Slackアプリをサイトごとに作り、使いたいアプリだけをチャンネルに招待する。たとえば、X用とGitHub用を招待したチャンネルでは、このBotはその2サイトのURLを展開する。対象は管理ダッシュボードの管理者に紐づけたSlackアカウントの新規投稿。
 
-## Slackアプリの設定
+展開コード、ワークスペースID、管理者の対応表は共通。SlackとのSocket Mode接続、Botトークン、担当サイト、招待されたチャンネルはアプリごとに管理する。
 
-1. Slackアプリで [Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/) を有効化し、`connections:write` を持つアプリレベルトークンを発行する。
-2. Bot Token Scopesに `channels:read`、`groups:read`、`channels:history`、`groups:history`、`chat:write`、`files:write` を追加する。Event SubscriptionsのBotイベントは `message.channels` と `message.groups`。
-3. 対象のワークスペースにアプリをインストールし、使うチャンネルにBotを招待する。Slack上の表示名に依存せず、管理者本人のSlackユーザーIDとDiscordユーザーIDを対応付ける。
-4. リポジトリー直下の `config.json` に `slack` を追加し、起動するサービスの環境に `SLACK_APP_TOKEN` と `SLACK_BOT_TOKEN` を設定する。環境変数で管理者を追加している場合は、ダッシュボードとSlackプロセスで同じ `DASHBOARD_ADMIN_USER_IDS` を組み込む。
+## セットアップ
+
+1. 利用するサイトのSlackアプリを作る。各アプリで [Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/) を有効にし、`connections:write` のアプリレベルトークンを発行する。
+2. Bot Token Scopesに `channels:read`、`groups:read`、`channels:history`、`groups:history`、`chat:write`、`files:write` を追加する。Botイベントは `message.channels` と `message.groups`。
+3. 元投稿にカードを付けたいドメインを **App unfurl domains** に登録し、`links:read`、`links:write` とBotイベント `link_shared` を追加する。Slackの上限は1アプリ5ドメイン。アプリ間で同じドメインや親子ドメインの登録を重複させない。
+4. 同じワークスペースに必要なアプリをインストールし、各チャンネルに利用するサイトのBotだけを招待する。
+5. リポジトリー直下の `config.json` に `slack` を追加する。`users` はSlackユーザーIDから管理ダッシュボードのDiscordユーザーIDへの対応表。管理者を環境変数で追加している場合は、ダッシュボードとSlackプロセスで同じ `DASHBOARD_ADMIN_USER_IDS` を設定する。
 
 ```json
 {
   "slack": {
     "enabled": true,
     "teamId": "T012ABCD345",
-    "appId": "A012ABCD345",
     "locale": "ja",
     "users": {
       "U012ABCD345": "123456789012345678"
+    },
+    "apps": {
+      "twitter": {
+        "appId": "A012ABCDE01",
+        "unfurlDomains": ["x.com", "twitter.com"]
+      },
+      "github": {
+        "appId": "A012ABCDE02",
+        "unfurlDomains": ["github.com"]
+      }
     }
   }
 }
 ```
 
-`npm run start:slack` でSlack専用プロセスを起動する。Slackのトークンや `enabled: true` が揃ったプロセスだけが接続する。対応表や管理者設定を変更したときはSlackプロセスを再起動する。同一ワークスペースのこの接続は単一プロセスで運用する。
+`slack.apps` のキーはプロバイダーID。各アプリを起動する環境に `SLACK_<ID大文字>_APP_TOKEN` と `SLACK_<ID大文字>_BOT_TOKEN` を設定する。たとえば、X用は `SLACK_TWITTER_APP_TOKEN` と `SLACK_TWITTER_BOT_TOKEN`。アプリIDとトークンは各アプリ固有のものを使う。
 
-## 元投稿にカードを表示する
+`npm run start:slack` で登録したアプリが同じプロセスに接続する。対応表やアプリ設定を変更したときはプロセスを再起動する。アプリIDがソケット接続と一致することを確認してからイベントを処理する。従来の単一アプリ構成から切り替える場合は、従来の `slack.appId` と `slack.unfurlDomains` を外し、アプリごとの設定を `slack.apps` に移す。
 
-Slackアプリの **App unfurl domains** に対象ホストを登録する。1アプリにつき最大5ドメインで、Xの `x.com` と `twitter.com` も別ドメインとして数える。Bot Token Scopesに `links:read` と `links:write` を追加し、Botイベントの `link_shared` を購読してワークスペースに再インストールする。登録したドメインを `config.json` の `slack.unfurlDomains` にも同じように設定する。
+## サイト別の登録候補
 
-```json
-{ "slack": { "unfurlDomains": ["x.com", "twitter.com"] } }
-```
+| アプリキー | App unfurl domains の候補 |
+| --- | --- |
+| `amazon` | `amazon.co.jp`、`amazon.com`、`a.co`、`amzn.to`、`primevideo.com` |
+| `booth` | `booth.pm` |
+| `github` | `github.com` |
+| `instagram` | `instagram.com` |
+| `niconico` | `nicovideo.jp`、`nico.ms` |
+| `pixiv` | `pixiv.net`、`phixiv.net`、`ppxiv.net` |
+| `spotify` | `open.spotify.com` |
+| `steam` | `steampowered.com`、`steamcommunity.com`、`s.team` |
+| `tiktok` | `tiktok.com` |
+| `twitch` | `twitch.tv` |
+| `twitter` | `x.com`、`twitter.com` |
+| `youtube` | `youtube.com`、`youtube-nocookie.com`、`youtu.be` |
 
-登録済みリンクは、送信された投稿の `link_shared` イベントで受け付け、`chat.unfurl` で元投稿にカードを付ける。公開されている画像はカード内に表示する。登録外のサイト、ファイルのアップロードが必要な展開、カードに収まらない内容はスレッドで表示する。Slackが登録済みURLのイベントを別アプリへ配信する場合、そのURLのカードはそのアプリが担当する。
+Slack側に登録したドメインと `slack.apps.<ID>.unfurlDomains` を一致させる。Amazonの国別ドメインや短縮URLなど、登録外でも既存のプロバイダーが認識するリンクは同じサイトのBotがスレッドに展開する。登録済みリンクは `chat.unfurl` で元投稿にカードを付ける。ファイルのアップロードが必要な展開やカードに収まらない内容はスレッドに表示する。
 
 ## 利用条件
 
 - 既存ダッシュボードの管理者IDに対応するSlackユーザーの新規投稿が対象。DM、複数人DM、Bot投稿、編集イベントは対象外。
-- Slack APIでBotの参加を確認してから展開し、カード表示、返信、ファイル公開の直前にも参加を再確認する。
-- Slackの再送はプロセス内で重複排除する。送信結果が不明な書き込みは自動再送しない。メディアを添付できない場合は、表示できる元リンクを使う。ダウンロードは1ファイル20 MiBまで。
+- アプリは担当サイトのリンクを選び、Slack APIでそのBotのチャンネル参加を確認する。カード表示、返信、ファイル公開の直前にも参加を確認する。
+- Slackの再送はアプリごとにプロセス内で重複排除する。送信結果が不明な書き込みは自動再送しない。メディアを添付できない場合は、表示できる元リンクを使う。ダウンロードは1ファイル20 MiBまで。

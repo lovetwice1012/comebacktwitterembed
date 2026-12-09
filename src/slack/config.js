@@ -26,15 +26,35 @@ function usesSlackUnfurl(rawUrl, domains) {
     return [...domains].some(domain => url.hostname === domain || url.hostname.endsWith('.' + domain));
 }
 
-function readSlackConfig(root = {}, env = process.env) {
+function readApp(app, providerId, common, env) {
+    const prefix = providerId ? 'SLACK_' + providerId.toUpperCase() : 'SLACK';
+    const appToken = env[prefix + '_APP_TOKEN'], botToken = env[prefix + '_BOT_TOKEN'];
+    if (!appToken?.startsWith('xapp-') || !botToken?.startsWith('xoxb-') || !appId.test(app?.appId)) {
+        throw new Error('Slack expansion requires app and bot tokens and an app ID for ' + (providerId || 'the shared app') + '.');
+    }
+    return { ...common, providerId, appId: app.appId, appToken, botToken, unfurlDomains: readUnfurlDomains(app.unfurlDomains) };
+}
+
+function validateDistinctApps(apps) {
+    for (const field of ['appId', 'appToken', 'botToken']) {
+        if (new Set(apps.map(app => app[field])).size !== apps.length) throw new Error('Each Slack site needs its own app ID and tokens.');
+    }
+    const previous = new Set();
+    for (const app of apps) {
+        for (const domain of app.unfurlDomains) {
+            if ([...previous].some(other => domain === other || domain.endsWith('.' + other) || other.endsWith('.' + domain))) {
+                throw new Error('Slack unfurl domains must not overlap between site apps.');
+            }
+        }
+        for (const domain of app.unfurlDomains) previous.add(domain);
+    }
+}
+
+function readSlackConfigs(root = {}, env = process.env) {
     const slack = root.slack;
-    if (slack?.enabled !== true) return null;
-    const appToken = env.SLACK_APP_TOKEN;
-    const botToken = env.SLACK_BOT_TOKEN;
-    if (!appToken?.startsWith('xapp-') || !botToken?.startsWith('xoxb-')
-        || !teamId.test(slack.teamId) || !appId.test(slack.appId)
-        || !slack.users || typeof slack.users !== 'object' || Array.isArray(slack.users)) {
-        throw new Error('Slack expansion requires app and bot tokens, workspace and app IDs, and a Slack-to-Discord user mapping.');
+    if (slack?.enabled !== true) return [];
+    if (!teamId.test(slack.teamId) || !slack.users || typeof slack.users !== 'object' || Array.isArray(slack.users)) {
+        throw new Error('Slack expansion requires a workspace ID and a Slack-to-Discord user mapping.');
     }
     const entries = Object.entries(slack.users);
     if (!entries.length || entries.some(([slackId, discordId]) => !userId.test(slackId) || !isDiscordUserId(discordId))) {
@@ -43,8 +63,19 @@ function readSlackConfig(root = {}, env = process.env) {
     const admins = new Set(dashboardAdminUserIds(root.dashboard?.adminUserIds, env.DASHBOARD_ADMIN_USER_IDS));
     const permitted = new Map(entries.filter(([_slackId, discordId]) => admins.has(String(discordId))));
     if (!permitted.size) throw new Error('No mapped Slack user has dashboard administrator access.');
-    return { appToken, botToken, teamId: slack.teamId, appId: slack.appId, permitted, unfurlDomains: readUnfurlDomains(slack.unfurlDomains),
-        locale: slack.locale === 'en' ? 'en' : 'ja' };
+    const common = { teamId: slack.teamId, permitted, locale: slack.locale === 'en' ? 'en' : 'ja' };
+    if (slack.apps === undefined) return [readApp(slack, null, common, env)];
+    if (!slack.apps || typeof slack.apps !== 'object' || Array.isArray(slack.apps) || !Object.keys(slack.apps).length) {
+        throw new Error('Configure at least one Slack site app in slack.apps.');
+    }
+    if (slack.appId !== undefined || slack.unfurlDomains !== undefined) throw new Error('Slack site apps have their own app IDs and unfurl domains.');
+    const registered = new Set(require('../providers/_loader').loadProviders().map(provider => provider.id));
+    const apps = Object.entries(slack.apps).map(([providerId, app]) => {
+        if (!registered.has(providerId)) throw new Error('Slack site apps must use an existing provider ID.');
+        return readApp(app, providerId, common, env);
+    });
+    validateDistinctApps(apps);
+    return apps;
 }
 
-module.exports = { readSlackConfig, usesSlackUnfurl };
+module.exports = { readSlackConfigs, usesSlackUnfurl };

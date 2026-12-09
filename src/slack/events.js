@@ -11,6 +11,8 @@ function authorizedEvent(payload, config) {
     const event = payload?.event;
     if (payload?.type !== 'event_callback' || payload.team_id !== config.teamId || payload.api_app_id !== config.appId
         || !eventId.test(payload.event_id) || !event || event.subtype || event.bot_id || event.bot_profile || !channelId.test(event.channel)) return null;
+    const botAuthorizations = Array.isArray(payload.authorizations) ? payload.authorizations.filter(item => item?.is_bot === true) : [];
+    if (config.botUserId && botAuthorizations.length && !botAuthorizations.some(item => item.user_id === config.botUserId)) return null;
     const discordUserId = config.permitted.get(event.user);
     if (!discordUserId) return null;
     const base = { id: payload.event_id, channel: event.channel, discordUserId };

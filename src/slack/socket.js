@@ -10,11 +10,15 @@ function socketUrl(value) {
     return url.href;
 }
 
-function connectOnce(url, { accept, signal, createSocket }) {
+class SlackAppMismatchError extends Error {}
+
+/** @param {string} url @param {{ accept: (payload: unknown) => boolean, appId?: string, signal?: AbortSignal, createSocket: (url: string) => WebSocket }} options */
+function connectOnce(url, { accept, appId, signal, createSocket }) {
     if (signal?.aborted) return Promise.resolve();
     return new Promise((resolve, reject) => {
         const socket = createSocket(url);
-        let opened = false, answered = true, finished = false;
+        let opened = false, answered = true, finished = false, admitted = !appId;
+        const helloTimeout = appId ? setTimeout(() => done(new Error('Slack Socket Mode did not confirm its app ID')), 15000) : null;
         const pulse = setInterval(() => {
             if (!opened || finished) return;
             if (!answered) { done(new Error('Slack Socket Mode heartbeat timed out')); return; }
@@ -25,6 +29,7 @@ function connectOnce(url, { accept, signal, createSocket }) {
             if (finished) return;
             finished = true;
             clearInterval(pulse);
+            clearTimeout(helloTimeout);
             signal?.removeEventListener('abort', onAbort);
             socket.terminate();
             if (error) reject(error);
@@ -42,6 +47,15 @@ function connectOnce(url, { accept, signal, createSocket }) {
             try { packet = JSON.parse(frame.toString()); }
             catch { return; }
             if (packet?.type === 'disconnect') { done(); return; }
+            if (packet?.type === 'hello' && appId) {
+                if (packet.connection_info?.app_id !== appId) {
+                    done(new SlackAppMismatchError('Slack Socket Mode was opened with the wrong app token.'));
+                    return;
+                }
+                admitted = true;
+                clearTimeout(helloTimeout);
+            }
+            if (!admitted) return;
             if (typeof packet?.envelope_id !== 'string' || packet.envelope_id.length > 128) return;
             try {
                 if (packet.type !== 'events_api' || accept(packet.payload)) {
@@ -56,18 +70,19 @@ function connectOnce(url, { accept, signal, createSocket }) {
     });
 }
 
-/** @param {{ api: ReturnType<import("./api").createSlackApi>, accept: (payload: unknown) => boolean, signal?: AbortSignal,
+/** @param {{ api: ReturnType<import("./api").createSlackApi>, accept: (payload: unknown) => boolean, appId?: string, signal?: AbortSignal,
  * warn?: (message: string) => void, createSocket?: (url: string) => WebSocket }} options */
-async function runSlackSocket({ api, accept, signal, warn = (_message) => {},
+async function runSlackSocket({ api, accept, appId, signal, warn = (_message) => {},
     createSocket = url => new WebSocket(url, { handshakeTimeout: 10000, maxPayload: 512 * 1024, perMessageDeflate: false }) }) {
     let backoff = 1000;
     while (!signal?.aborted) {
         try {
             const connection = await api.call('apps.connections.open');
-            await connectOnce(socketUrl(connection.url), { accept, signal, createSocket });
+            await connectOnce(socketUrl(connection.url), { accept, appId, signal, createSocket });
             backoff = 1000;
-        } catch {
+        } catch (error) {
             if (signal?.aborted) break;
+            if (error instanceof SlackAppMismatchError) throw error;
             warn('Slack connection will retry');
             backoff = Math.min(backoff * 2, 30000);
         }

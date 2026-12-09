@@ -35,7 +35,7 @@ function createSlackApi(config, { fetch = globalThis.fetch, signal } = {}) {
                 }
             }
             if (!response.ok) throw new Error('Slack API request failed: ' + method);
-            const result = /** @type {{ ok?: boolean, upload_url?: string, file_id?: string, url?: string, team_id?: string, bot_id?: string }} */ (await response.json());
+            const result = /** @type {{ ok?: boolean, upload_url?: string, file_id?: string, url?: string, team_id?: string, bot_id?: string, user_id?: string }} */ (await response.json());
             if (result?.ok !== true) throw new Error('Slack API rejected: ' + method);
             return result;
         }

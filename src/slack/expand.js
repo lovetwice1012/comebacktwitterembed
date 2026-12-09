@@ -122,9 +122,10 @@ function makeUnfurlBlocks(steps) {
 
 /** @param {{ api: ReturnType<import("./api").createSlackApi>, locale: string, signal?: AbortSignal,
  * canUseChannel: (channel: string) => Promise<boolean>, warn?: (message: string) => void,
- * findUrls?: typeof extractAllUrls, extract?: typeof extractSteps, prepareFile?: typeof prepareSlackFile, unfurlDomains?: Set<string> }} options */
+ * findUrls?: typeof extractAllUrls, extract?: typeof extractSteps, prepareFile?: typeof prepareSlackFile, providerId?: string | null, unfurlDomains?: Set<string> }} options */
 function createSlackExpansion({ api, locale, signal, canUseChannel, warn = (_message) => {},
-    findUrls = extractAllUrls, extract = extractSteps, prepareFile = prepareSlackFile, unfurlDomains = new Set() }) {
+    findUrls = extractAllUrls, extract = extractSteps, prepareFile = prepareSlackFile, providerId, unfurlDomains = new Set() }) {
+    const siteMatches = text => findUrls(text).filter(match => !providerId || match.provider.id === providerId);
     async function publishStep(event, step) {
         if (!await canUseChannel(event.channel)) return false;
         const uploaded = [], fallbackLinks = [];
@@ -177,14 +178,17 @@ function createSlackExpansion({ api, locale, signal, canUseChannel, warn = (_mes
     }
 
     async function publishUnfurls(event) {
-        if (!await canUseChannel(event.channel)) return;
-        const unfurls = {}, threads = [];
+        const candidates = [];
         for (const url of event.urls) {
             if (!usesSlackUnfurl(url, unfurlDomains)) continue;
             // Use the exact link received from Slack as the unfurl key even if
             // the provider matcher removes query parameters for extraction.
-            const match = findUrls(url).find(candidate => url.startsWith(candidate.url));
-            if (!match) continue;
+            const match = siteMatches(url).find(candidate => url.startsWith(candidate.url));
+            if (match) candidates.push({ url, match });
+        }
+        if (!candidates.length || !await canUseChannel(event.channel)) return;
+        const unfurls = {}, threads = [];
+        for (const { url, match } of candidates) {
             const steps = await readSteps(match, event);
             const blocks = makeUnfurlBlocks(steps);
             if (!blocks) {
@@ -204,7 +208,7 @@ function createSlackExpansion({ api, locale, signal, canUseChannel, warn = (_mes
         if (event.urls) return publishUnfurls(event);
         // Slack delivers both message and link_shared for a registered URL.
         // Only link_shared owns that URL so it cannot also receive a reply.
-        const urls = findUrls(slackText(event.text)).filter(match => !usesSlackUnfurl(match.url, unfurlDomains)).slice(0, 5);
+        const urls = siteMatches(slackText(event.text)).filter(match => !usesSlackUnfurl(match.url, unfurlDomains)).slice(0, 5);
         if (!urls.length || !await canUseChannel(event.channel)) return;
         for (const match of urls) if (!await publishThread(event, await readSteps(match, event))) return;
     };
