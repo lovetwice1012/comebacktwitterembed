@@ -10,7 +10,7 @@ const { loadSlackRuntime, verifyIdentity } = require('../run-slack-bot.cjs');
 const { readSlackConfigs } = require('../../src/slack/config');
 const readSlackConfig = (root, env) => readSlackConfigs(root, env)[0] ?? null;
 const { authorizedEvent, createSlackInbox, channelAvailable } = require('../../src/slack/events');
-const { createSlackExpansion, makeBlocks, slackText } = require('../../src/slack/expand');
+const { createSlackExpansion, extractSteps, makeBlocks, slackText } = require('../../src/slack/expand');
 const { createSlackApi } = require('../../src/slack/api');
 const { prepareSlackFile } = require('../../src/slack/media');
 const { connectOnce, socketUrl } = require('../../src/slack/socket');
@@ -175,7 +175,8 @@ test('Slack uses every currently registered provider and publishes to the origin
         assert.equal(body.unfurl_links, false);
         assert.equal(body.blocks[0].text.type, 'plain_text');
         assert.match(body.blocks[0].text.text, /<!channel>/);
-        assert.equal(body.blocks[1].type, 'image');
+        const image = body.blocks[0].text.text.startsWith('amazon\n') ? body.blocks[0].accessory : body.blocks[1];
+        assert.equal(image.type, 'image');
     }
 });
 
@@ -323,6 +324,77 @@ test('registered links unfurl once on the original post and other sites still us
     assert.equal(body.channel, channel);
     assert.deepEqual(Object.keys(body.unfurls), [xLink]);
     assert.equal(body.unfurls[xLink].blocks[1].image_url, xImage);
+});
+
+test('Amazon’s inline card keeps the product facts, one thumbnail and distinct destinations', () => {
+    const source = 'https://amazon.co.jp/dp/B0ABCDEFGHI';
+    const canonical = 'https://www.amazon.co.jp/dp/B0ABCDEFGHI';
+    const another = 'https://www.amazon.co.jp/dp/B0ABCDEFFF';
+    const title = '開発キット。';
+    const blocks = makeBlocks({
+        embeds: [{ title, url: canonical, description: title + 'がグラフィックボードストアでいつでもお買い得。当日お届け可能です。',
+            image: { url: 'https://example.com/product.jpg' }, fields: [
+                { name: '価格', value: '￥950,978', inline: true },
+                { name: 'Brand', value: 'ブランド: NVIDIA', inline: true },
+                { name: 'Review count', value: '30', inline: true },
+            ] }],
+        components: [{ components: [{ style: 5, url: source }, { style: 5, url: another }] }],
+    }, [], { sourceUrl: source, providerId: 'amazon', locale: 'ja' });
+    assert.equal(blocks.length, 3);
+    assert.equal(blocks[0].text.text, title);
+    assert.equal(blocks[0].accessory.image_url, 'https://example.com/product.jpg');
+    assert.deepEqual(blocks[1].fields.map(field => field.text), ['価格\n￥950,978', 'ブランド\nNVIDIA', 'レビュー数\n30']);
+    assert.equal(blocks[2].text.text, '<' + another + '>');
+
+    const description = makeBlocks({ embeds: [{ title, description: title + 'メモリは128GBです。' }] }, [], { providerId: 'amazon' });
+    assert.equal(description[0].text.text, title + '\nメモリは128GBです。');
+});
+
+test('X’s Slack extractor keeps the real post author, body and single photo, and skips flagged posts', async () => {
+    const twitter = require('../../src/providers/twitter');
+    const xPhoto = 'https://pbs.twimg.com/media/attachment.jpg';
+    const tweet = { user_name: 'Creator', user_screen_name: 'example', text: 'A photo and its description',
+        tweetURL: samples.twitter, mediaURLs: [xPhoto], tweetID: '1234567890123456789' };
+    const getSteps = data => extractSteps({ url: samples.twitter, provider: { ...twitter,
+        extract: (message, url, settings, opts) => twitter.extract(message, url, settings, {
+            ...opts, [twitter.prefetchOption]: structuredClone(data),
+        }),
+    } }, { channel, ts, discordUserId }, 'ja');
+
+    const [step] = await getSteps(tweet);
+    assert.equal(step.embeds[0].title, 'Creator');
+    assert.equal(step.embeds[0].description, 'A photo and its description');
+    assert.equal(step.embeds[0].image.url, xPhoto);
+    assert.equal(step.embeds[0].author, undefined);
+    assert.equal(step.embeds[0].fields, undefined);
+    assert.deepEqual(await getSteps({ ...tweet, possibly_sensitive: true }), []);
+});
+
+test('an X video keeps the original card and sends one named media reply while refresh only updates the card', async () => {
+    const calls = [], uploads = [];
+    const video = 'https://video.twimg.com/ext_tw_video/123/pu/vid/example.mp4';
+    const expand = createSlackExpansion({
+        canUseChannel: async () => true, locale: 'ja', unfurlDomains: inlineConfig.unfurlDomains,
+        api: { call: async (method, body) => calls.push([method, body]), upload: async file => {
+            uploads.push(file.name);
+            return { id: 'FVIDEO', title: file.name };
+        } },
+        extract: async () => [{ embeds: [{ title: 'Creator', description: 'The actual post',
+            url: samples.twitter.replace('x.com', 'twitter.com') }], files: [video, xImage], safeTwitterMedia: true }],
+        prepareFile: async entry => {
+            assert.equal(entry, video);
+            return { name: 'upstream.mp4', bytes: Buffer.from('video'), contentType: 'video/mp4' };
+        },
+    });
+    await expand(authorizedEvent(postedUnfurl({ thread_ts: '1720000000.123456' }), inlineConfig));
+    await expand(authorizedEvent(postedUnfurl({ is_unfurl_refresh: true }), inlineConfig));
+    assert.deepEqual(calls.map(([method]) => method), ['chat.unfurl', 'files.completeUploadExternal', 'chat.unfurl']);
+    assert.deepEqual(uploads, ['example-video.mp4']);
+    const blocks = calls[0][1].unfurls[xLink].blocks;
+    assert.equal(blocks[0].text.text, 'Creator\nThe actual post');
+    assert.equal(blocks[1].image_url, xImage);
+    assert.equal(blocks.length, 2);
+    assert.equal(calls[1][1].thread_ts, '1720000000.123456');
 });
 
 test('an uploaded file uses the parent thread and a refresh does not send the same file again', async () => {

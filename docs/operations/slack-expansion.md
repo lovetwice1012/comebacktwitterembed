@@ -63,7 +63,7 @@ Slackアプリをサイトごとに作り、使いたいアプリだけをチャ
 | `twitter` | `x.com`、`twitter.com` |
 | `youtube` | `youtube.com`、`youtube-nocookie.com`、`youtu.be` |
 
-Slack側に登録したドメインと `slack.apps.<ID>.unfurlDomains` を一致させる。Amazonの国別ドメインや短縮URLなど、登録外でも既存のプロバイダーが認識するリンクは同じサイトのBotがスレッドに展開する。登録済みリンクは `chat.unfurl` で元投稿にカードを付ける。ファイルのアップロードが必要な展開やカードに収まらない内容はスレッドに表示する。
+Slack側に登録したドメインと `slack.apps.<ID>.unfurlDomains` を一致させる。Amazonの国別ドメインや短縮URLなど、登録外でも既存のプロバイダーが認識するリンクは同じサイトのBotがスレッドに展開する。登録済みリンクは `chat.unfurl` で元投稿に本文と画像を表示する。動画などアップロードが必要なファイルはスレッドに添付する。Slackのカードに収まらない場合は、展開をスレッドに表示する。
 
 ## 利用条件
 

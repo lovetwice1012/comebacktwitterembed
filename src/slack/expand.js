@@ -9,6 +9,11 @@ const { describeTwitterPhoto } = require('../providers/twitter/attachmentNames')
 const { mediaUrl, fileSpec, prepareSlackFile } = require('./media');
 const { usesSlackUnfurl } = require('./config');
 
+/** @typedef {{ sourceUrl?: string, providerId?: string, locale?: string }} SlackPresentation */
+/** @typedef {{ type: string, text: string, emoji?: boolean }} SlackText */
+/** @typedef {{ type: string, image_url: string, alt_text: string }} SlackImage */
+/** @typedef {{ type: string, text?: SlackText, fields?: SlackText[], accessory?: SlackImage, image_url?: string, alt_text?: string }} SlackBlock */
+
 function slackText(text) {
     return text.replace(/<(https?:\/\/[^>|]+)(?:\|[^>]*)?>/gi, '$1')
         .replace(/&(amp|lt|gt);/g, (_match, entity) => ({ amp: '&', lt: '<', gt: '>' }[entity]));
@@ -37,39 +42,99 @@ function slackLink(raw) {
     return '<' + escaped + '>';
 }
 
-function makeBlocks(step, fallbackLinks = []) {
-    const blocks = [], referenced = new Set(), images = new Set();
+function linkKey(url) {
+    if (/^(www\.)?(x|twitter)\.com$/.test(url.hostname)) {
+        const post = /^\/(?:[^/]+|i\/web)\/status\/(\d+)\/?$/.exec(url.pathname);
+        if (post) return 'x:' + post[1];
+    }
+    return url.href.replace(/^https:\/\/www\.(?=amazon\.)/, 'https://');
+}
+
+function amazonDescription(title, description) {
+    if (!title || typeof description !== 'string' || !description.startsWith(title)) return description;
+    const rest = description.slice(title.length);
+    if (rest && !/[。.!?！？]$/.test(title) && !/^[\s。.!?！？]|^が[^。\n]*ストアでいつでもお買い得/u.test(rest)) return description;
+    const detail = rest.trim().replace(/^[。.!?！？]+\s*/, '');
+    return /^が[^。\n]*ストアでいつでもお買い得[。．.]/u.test(detail) ? '' : detail;
+}
+
+/** @param {any} step @param {string[]} [fallbackLinks] @param {SlackPresentation} [presentation] */
+function makeBlocks(step, fallbackLinks = [], { sourceUrl, providerId, locale } = {}) {
+    /** @type {SlackBlock[]} */
+    const blocks = [];
+    const referenced = new Set(), images = new Set();
     for (const file of step.files || []) {
         const spec = fileSpec(file);
         const direct = typeof file === 'string' ? file : file?.fallbackUrl || file?.attachment;
         const url = spec?.url || mediaUrl(direct);
         if (url) referenced.add(url.href);
     }
+    const plain = value => ({ type: 'plain_text', text: value, emoji: false });
     const text = value => {
-        for (const part of chunks(value)) blocks.push({ type: 'section', text: { type: 'plain_text', text: part, emoji: false } });
+        /** @type {SlackBlock[]} */
+        const sections = chunks(value).map(part => ({ type: 'section', text: plain(part) }));
+        blocks.push(...sections);
+        return sections[0];
     };
-    const links = new Set(fallbackLinks);
+    const links = new Map();
+    const source = mediaUrl(sourceUrl);
+    const sourceKey = source && linkKey(source);
+    const addLink = raw => {
+        const url = mediaUrl(raw);
+        if (!url) return;
+        const key = linkKey(url);
+        if (key !== sourceKey && !links.has(key)) links.set(key, url.href);
+    };
+    for (const link of fallbackLinks) addLink(link);
     text(step.content);
     for (const value of step.embeds || []) {
         const embed = typeof value?.toJSON === 'function' ? value.toJSON() : value || {};
-        text([embed.title, embed.author?.name, embed.description].filter(Boolean).join('\n'));
-        for (const field of embed.fields || []) text([field.name, field.value].filter(Boolean).join('\n'));
+        const amazon = providerId === 'amazon';
+        const description = amazon ? amazonDescription(embed.title, embed.description) : embed.description;
+        const summary = text([embed.title, embed.author?.name, description].filter(Boolean).join('\n'));
+        let fields = [];
+        const flushFields = () => {
+            if (!fields.length) return;
+            blocks.push({ type: 'section', fields });
+            fields = [];
+        };
+        for (const field of embed.fields || []) {
+            let name = field.name;
+            let fieldValue = field.value;
+            if (amazon && locale === 'ja') {
+                if (name === 'Brand') {
+                    name = 'ブランド';
+                    if (typeof fieldValue === 'string') fieldValue = fieldValue.replace(/^(?:ブランド|Brand)\s*[：:]\s*/i, '');
+                } else if (name === 'Review count') name = 'レビュー数';
+            }
+            const details = [name, fieldValue].filter(part => part != null && part !== '').join('\n');
+            if (field.inline === true && details && details.length <= 2000) {
+                fields.push(plain(details));
+                if (fields.length === 10) flushFields();
+            } else {
+                flushFields();
+                text(details);
+            }
+        }
+        flushFields();
         for (const image of [embed.image?.url, embed.thumbnail?.url]) {
             const url = mediaUrl(image);
             if (!url || url.href.length > 3000 || referenced.has(url.href) || images.has(url.href) || /^SPOILER_/i.test(url.pathname.split('/').at(-1) || '')) continue;
             images.add(url.href);
-            blocks.push({ type: 'image', image_url: url.href, alt_text: String(embed.title || 'Image').slice(0, 100) });
+            const picture = { type: 'image', image_url: url.href, alt_text: String(embed.title || 'Image').slice(0, 100) };
+            if (amazon && summary && !summary.accessory) summary.accessory = picture;
+            else blocks.push(picture);
         }
-        if (embed.url) links.add(embed.url);
-        if (embed.video?.url) links.add(embed.video.url);
+        addLink(embed.url);
+        addLink(embed.video?.url);
     }
     for (const row of step.components || []) {
         for (const component of row?.toJSON?.().components || row?.components || []) {
             const data = component.toJSON?.() || component;
-            if (data?.style === 5 && data.url) links.add(data.url);
+            if (data?.style === 5) addLink(data.url);
         }
     }
-    for (const value of links) {
+    for (const value of links.values()) {
         const link = slackLink(value);
         if (link && link.length <= 2900) blocks.push({ type: 'section', text: { type: 'mrkdwn', text: link } });
     }
@@ -88,8 +153,9 @@ async function extractSteps(match, event, locale) {
         legacy_mode: false, anonymous_expand: true, non_nsfw_channel_sensitive_restriction_enabled: true,
         pixiv_r18_non_nsfw_channel_sensitive_restriction_enabled: true,
         pixiv_r18g_non_nsfw_channel_sensitive_restriction_enabled: true };
+    const opts = match.provider.id === 'twitter' ? { presentation: 'slack' } : undefined;
     const output = await telemetry.run({ preview: true, provider_id: match.provider.id }, () =>
-        runBoundedFetches(12, () => match.provider.extract(message, match.url, settings)));
+        runBoundedFetches(12, () => match.provider.extract(message, match.url, settings, opts)));
     return Array.isArray(output) ? output : output ? [output] : [];
 }
 
@@ -99,25 +165,39 @@ function mayShowFallback(step, value) {
     catch { return false; }
 }
 
-function makeUnfurlBlocks(steps) {
-    const blocks = [];
+function makeUnfurl(steps, presentation) {
+    const blocks = [], attachments = [];
     for (const step of steps) {
-        blocks.push(...makeBlocks(step));
+        blocks.push(...makeBlocks(step, [], presentation));
+        const files = [];
         for (const entry of step.files || []) {
             const file = fileSpec(entry);
             if (!file) continue;
-            if (typeof file.value !== 'string' || !file.url || file.url.href.length > 3000) return null;
-            if (step.safeTwitterMedia) {
-                try { validateTwitterMediaUrl(file.url.href, 'photo'); }
-                catch { return null; }
-            } else if (!describeTwitterPhoto(file.url.href) && !/\.(?:jpe?g|png|gif|webp|avif)$/i.test(file.name)) {
-                return null;
+            const url = file.url?.href;
+            let publicImage = typeof file.value === 'string' && url && url.length <= 3000;
+            if (publicImage && step.safeTwitterMedia) {
+                try { validateTwitterMediaUrl(url, 'photo'); }
+                catch { publicImage = false; }
+            } else if (publicImage) {
+                publicImage = Boolean(describeTwitterPhoto(url) || /\.(?:jpe?g|png|gif|webp|avif)$/i.test(file.name));
             }
-            blocks.push({ type: 'image', image_url: file.url.href, alt_text: file.name.slice(0, 100) || 'Image' });
+            if (publicImage) {
+                blocks.push({ type: 'image', image_url: url, alt_text: file.name.slice(0, 100) || 'Image' });
+            } else {
+                files.push(entry);
+            }
         }
-        if (blocks.length > 45) return null;
+        if (files.length) attachments.push({ files, safeTwitterMedia: step.safeTwitterMedia });
+        if (blocks.length > 45) return { blocks: [], attachments: steps };
     }
-    return blocks;
+    return { blocks, attachments };
+}
+
+function nameTwitterVideo(file, presentation, index) {
+    if (presentation?.providerId !== 'twitter' || file.contentType !== 'video/mp4') return file;
+    const handle = mediaUrl(presentation.sourceUrl)?.pathname.match(/^\/([A-Za-z0-9_]{1,15})\/status\/\d+/)?.[1];
+    const name = (handle || 'x') + '-video' + (index > 1 ? '-' + index : '') + '.mp4';
+    return { ...file, name };
 }
 
 /** @param {{ api: ReturnType<import("./api").createSlackApi>, locale: string, signal?: AbortSignal,
@@ -126,23 +206,27 @@ function makeUnfurlBlocks(steps) {
 function createSlackExpansion({ api, locale, signal, canUseChannel, warn = (_message) => {},
     findUrls = extractAllUrls, extract = extractSteps, prepareFile = prepareSlackFile, providerId, unfurlDomains = new Set() }) {
     const siteMatches = text => findUrls(text).filter(match => !providerId || match.provider.id === providerId);
-    async function publishStep(event, step) {
+    async function publishStep(event, step, presentation) {
         if (!await canUseChannel(event.channel)) return false;
         const uploaded = [], fallbackLinks = [];
+        let videoIndex = 0;
         for (const entry of step.files || []) {
             signal?.throwIfAborted();
             const spec = fileSpec(entry);
             if (!spec) continue;
             try {
                 const file = await prepareFile(entry, { checkTwitter: step.safeTwitterMedia === true, signal });
-                if (file) uploaded.push(await api.upload(file));
+                if (file) {
+                    if (file.contentType === 'video/mp4') videoIndex++;
+                    uploaded.push(await api.upload(nameTwitterVideo(file, presentation, videoIndex)));
+                }
             } catch {
                 signal?.throwIfAborted();
                 if (spec.url && mayShowFallback(step, spec.url.href)) fallbackLinks.push(spec.url.href);
                 warn('Slack media could not be attached');
             }
         }
-        const blocks = makeBlocks(step, fallbackLinks);
+        const blocks = makeBlocks(step, fallbackLinks, presentation);
         const reply = { channel: event.channel, thread_ts: event.threadTs };
         const label = locale === 'en' ? 'Link preview' : 'リンクのプレビュー';
         for (let i = 0; i < blocks.length; i += 45) {
@@ -171,9 +255,9 @@ function createSlackExpansion({ api, locale, signal, canUseChannel, warn = (_mes
         }
     }
 
-    async function publishThread(event, steps) {
+    async function publishThread(event, steps, presentation) {
         // A failed or ambiguous post is never retried. Stop its continuations.
-        for (const step of steps) if (!await publishStep(event, step)) return false;
+        for (const step of steps) if (!await publishStep(event, step, presentation)) return false;
         return true;
     }
 
@@ -190,18 +274,16 @@ function createSlackExpansion({ api, locale, signal, canUseChannel, warn = (_mes
         const unfurls = {}, threads = [];
         for (const { url, match } of candidates) {
             const steps = await readSteps(match, event);
-            const blocks = makeUnfurlBlocks(steps);
-            if (!blocks) {
-                if (!event.refresh) threads.push(steps);
-            } else if (blocks.length) {
-                unfurls[url] = { blocks };
-            }
+            const presentation = { sourceUrl: url, providerId: match.provider.id, locale };
+            const { blocks, attachments } = makeUnfurl(steps, presentation);
+            if (blocks.length) unfurls[url] = { blocks };
+            if (!event.refresh && attachments.length) threads.push({ steps: attachments, presentation });
         }
         if (Object.keys(unfurls).length) {
             if (!await canUseChannel(event.channel)) return;
             await api.call('chat.unfurl', { channel: event.channel, ts: event.ts, unfurls });
         }
-        for (const steps of threads) if (!await publishThread(event, steps)) return;
+        for (const { steps, presentation } of threads) if (!await publishThread(event, steps, presentation)) return;
     }
 
     return async function expand(event) {
@@ -210,7 +292,10 @@ function createSlackExpansion({ api, locale, signal, canUseChannel, warn = (_mes
         // Only link_shared owns that URL so it cannot also receive a reply.
         const urls = siteMatches(slackText(event.text)).filter(match => !usesSlackUnfurl(match.url, unfurlDomains)).slice(0, 5);
         if (!urls.length || !await canUseChannel(event.channel)) return;
-        for (const match of urls) if (!await publishThread(event, await readSteps(match, event))) return;
+        for (const match of urls) {
+            const presentation = { sourceUrl: match.url, providerId: match.provider.id, locale };
+            if (!await publishThread(event, await readSteps(match, event), presentation)) return;
+        }
     };
 }
 

@@ -426,10 +426,10 @@ function appendDescription(embed, text) {
     if (embed.description.length > DESC_MAX_LENGTH) embed.description = embed.description.slice(0, DESC_MAX_LENGTH - 3) + '...';
 }
 
-function applyArticleMerge(embed, tweet, s) {
+function applyArticleMerge(embed, tweet, s, plainText = false) {
     if (!tweet.article) return;
     const titleLine = showArticleItem(s, 'article_title') && tweet.article.title
-        ? STR.articleTitlePrefix + '**' + tweet.article.title + '**'
+        ? STR.articleTitlePrefix + (plainText ? tweet.article.title : '**' + tweet.article.title + '**')
         : '';
     let previewText = showArticleItem(s, 'article_preview') ? (tweet.article.preview_text ?? '') : '';
     if (previewText) {
@@ -733,6 +733,7 @@ async function extract(message, url, s, opts) {
     opts = opts || {};
     const quoted = opts.quoted === true;
     const depth = opts.depth ?? 0;
+    const forSlack = opts.presentation === 'slack';
     s = s || {};
 
     const lang = toApiLocaleFamily(s.defaultLanguage);
@@ -756,6 +757,7 @@ async function extract(message, url, s, opts) {
     }
     notifyAlttwitter(tweet.tweetURL);
     s = applyAccountQuoteDepth(s, tweet);
+    if (forSlack && tweetHasSensitiveMedia(tweet)) return null;
 
     // ---- banned word: extractor 内で完結処理 (副作用直接) ----
     if (containsBannedWord(tweet.text, s.bannedWords)) {
@@ -789,7 +791,7 @@ async function extract(message, url, s, opts) {
 
     // compact 判定
     const useCompactEmbed =
-        s.legacy_mode === false
+        !forSlack && s.legacy_mode === false
         && !quoted
         && (s.deletemessageifonlypostedtweetlink !== true || !sourceMessageIsOnlyUrl)
         && !saved;
@@ -805,7 +807,7 @@ async function extract(message, url, s, opts) {
             || ((s.secondary_extract_mode_video ?? true) && containsVideo);
         const shouldSuppress = !shouldExtract && (mediaURLs.length > 0 || !tweet.article);
         if (shouldSuppress && tweet.qrtURL && canRecurseQuoted(s, depth)) {
-            const r = await recurseQuoted(message, tweet.qrtURL, s, depth);
+            const r = await recurseQuoted(message, tweet.qrtURL, s, depth, opts.presentation);
             if (r == null) return null;
             return Array.isArray(r) ? r : [r];
         }
@@ -817,13 +819,22 @@ async function extract(message, url, s, opts) {
     }
 
     // Embed
-    let embed = useCompactEmbed
-        ? buildCompactEmbed(tweet, lang, requesterAuthorName, s)
-        : buildFullEmbed(tweet, lang, requesterAuthorName, isAnon, s);
+    let embed;
+    if (forSlack) {
+        embed = {
+            title: tweet.user_name || tweet.user_screen_name,
+            url: tweet.tweetURL,
+            description: twitterTextMode(s) === 'normal' ? tweet.text : undefined,
+        };
+    } else {
+        embed = useCompactEmbed
+            ? buildCompactEmbed(tweet, lang, requesterAuthorName, s)
+            : buildFullEmbed(tweet, lang, requesterAuthorName, isAnon, s);
+    }
 
     if (useCompactEmbed && s.passive_mode === true) delete embed.description;
     embed = applySavedOverlay(embed, saved);
-    applyArticleMerge(embed, tweet, s);
+    applyArticleMerge(embed, tweet, s, forSlack);
 
     // routeMedia
     const route = routeMedia(tweet, embed, useCompactEmbed, lang, s.sendMediaAsAttachmentsAsDefault);
@@ -892,7 +903,7 @@ async function extract(message, url, s, opts) {
     if (tweet.qrtURL && canRecurseQuoted(s, depth)) {
         const quoteMode = twitterQuoteMode(s);
         const childSettings = quoteMode === 'summary' ? { ...s, twitter_quote_mode: 'hidden' } : s;
-        const childSteps = await extractQuotedWithEvidence(message, tweet.qrtURL, childSettings, depth + 1);
+        const childSteps = await extractQuotedWithEvidence(message, tweet.qrtURL, childSettings, depth + 1, opts.presentation);
         if (Array.isArray(childSteps)) {
             if (quoteMode === 'summary') {
                 const summaryStep = summarizeQuoteSteps(childSteps, lang);
@@ -920,19 +931,19 @@ async function extract(message, url, s, opts) {
     return allSteps;
 }
 
-async function recurseQuoted(message, quoteUrl, s, depth) {
+async function recurseQuoted(message, quoteUrl, s, depth, presentation) {
     if (!quoteUrl) return null;
     if (!canRecurseQuoted(s, depth)) return null;
-    return await extractQuotedWithEvidence(message, quoteUrl, s, depth + 1);
+    return await extractQuotedWithEvidence(message, quoteUrl, s, depth + 1, presentation);
 }
 
-async function extractQuotedWithEvidence(message, url, settings, depth) {
+async function extractQuotedWithEvidence(message, url, settings, depth, presentation) {
     const telemetry = require('../../adminSupport/telemetry');
     const parent = telemetry.current();
     const resultState = {};
     return telemetry.run({ resultState, url, parent_span_id: parent?.request_id }, async () => {
         telemetry.event('quote', 'started', { url, depth });
-        const steps = await extract(message, url, settings, { quoted: true, depth });
+        const steps = await extract(message, url, settings, { quoted: true, depth, presentation });
         telemetry.event('quote', 'completed', { url, depth, ...resultState, generatedSteps: Array.isArray(steps) ? steps.length : 0 });
         if (['failed', 'target_constraint'].includes(resultState.outcome) && parent?.resultState) {
             parent.resultState.childFailures ||= [];
