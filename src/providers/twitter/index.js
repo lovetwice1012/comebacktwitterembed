@@ -329,11 +329,11 @@ function twitterStatsLayout(s) {
     return 'description';
 }
 
-function tweetStatsLine(tweet, lang, s) {
+function tweetStatsLine(tweet, lang, s, icons = [':speech_balloon:', ':recycle:', ':heart:']) {
     if (twitterStatsLayout(s) !== 'description') return '';
-    return ':speech_balloon:' + (tweet.replies ?? 0) + tr(STR.statsReplies, lang)
-        + ' \u2022 :recycle:' + (tweet.retweets ?? 0) + tr(STR.statsReposts, lang)
-        + ' \u2022 :heart:' + (tweet.likes ?? 0) + tr(STR.statsLikes, lang);
+    return icons[0] + (tweet.replies ?? 0) + tr(STR.statsReplies, lang)
+        + ' \u2022 ' + icons[1] + (tweet.retweets ?? 0) + tr(STR.statsReposts, lang)
+        + ' \u2022 ' + icons[2] + (tweet.likes ?? 0) + tr(STR.statsLikes, lang);
 }
 
 function addEmbedField(embed, name, value, inline = true) {
@@ -821,11 +821,18 @@ async function extract(message, url, s, opts) {
     // Embed
     let embed;
     if (forSlack) {
+        const handle = tweet.user_screen_name && '@' + tweet.user_screen_name;
+        const title = tweet.user_name && handle ? `${tweet.user_name} (${handle})` : tweet.user_name || handle;
+        const stats = [tweet.replies, tweet.retweets, tweet.likes].some(value => value != null)
+            ? tweetStatsLine(tweet, lang, s, ['💬 ', '🔁 ', '♥ ']) : '';
         embed = {
-            title: tweet.user_name || tweet.user_screen_name,
+            title,
             url: tweet.tweetURL,
             description: twitterTextMode(s) === 'normal' ? tweet.text : undefined,
+            footer: stats ? { text: stats } : undefined,
+            timestamp: tweet.date ? new Date(tweet.date) : undefined,
         };
+        applyTweetStatsFields(embed, tweet, lang, s);
     } else {
         embed = useCompactEmbed
             ? buildCompactEmbed(tweet, lang, requesterAuthorName, s)

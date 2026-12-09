@@ -12,7 +12,7 @@ const { usesSlackUnfurl } = require('./config');
 /** @typedef {{ sourceUrl?: string, providerId?: string, locale?: string }} SlackPresentation */
 /** @typedef {{ type: string, text: string, emoji?: boolean }} SlackText */
 /** @typedef {{ type: string, image_url: string, alt_text: string }} SlackImage */
-/** @typedef {{ type: string, text?: SlackText, fields?: SlackText[], accessory?: SlackImage, image_url?: string, alt_text?: string }} SlackBlock */
+/** @typedef {{ type: string, text?: SlackText, fields?: SlackText[], elements?: SlackText[], accessory?: SlackImage, image_url?: string, alt_text?: string }} SlackBlock */
 
 function slackText(text) {
     return text.replace(/<(https?:\/\/[^>|]+)(?:\|[^>]*)?>/gi, '$1')
@@ -125,6 +125,16 @@ function makeBlocks(step, fallbackLinks = [], { sourceUrl, providerId, locale } 
             if (amazon && summary && !summary.accessory) summary.accessory = picture;
             else blocks.push(picture);
         }
+        if (providerId === 'twitter') {
+            const elements = [];
+            if (embed.footer?.text) elements.push(plain(embed.footer.text));
+            const timestamp = embed.timestamp && new Date(embed.timestamp).getTime();
+            if (Number.isFinite(timestamp)) {
+                const fallback = new Date(timestamp).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+                elements.push({ type: 'mrkdwn', text: `<!date^${Math.floor(timestamp / 1000)}^{date_short_pretty} {time}|${fallback}>` });
+            }
+            if (elements.length) blocks.push({ type: 'context', elements });
+        }
         addLink(embed.url);
         addLink(embed.video?.url);
     }
@@ -227,19 +237,20 @@ function createSlackExpansion({ api, locale, signal, canUseChannel, warn = (_mes
             }
         }
         const blocks = makeBlocks(step, fallbackLinks, presentation);
-        const reply = { channel: event.channel, thread_ts: event.threadTs };
+        const threadTs = presentation?.providerId === 'twitter' && event.threadTs === event.ts ? undefined : event.threadTs;
+        const thread = threadTs ? { thread_ts: threadTs } : {};
         const label = locale === 'en' ? 'Link preview' : 'リンクのプレビュー';
         for (let i = 0; i < blocks.length; i += 45) {
             if (!await canUseChannel(event.channel)) return false;
             const part = blocks.slice(i, i + 45);
             const summary = part.find(item => item.text?.type === 'plain_text')?.text.text || label;
-            await api.call('chat.postMessage', { ...reply, text: escapeSlackText(summary), blocks: part,
+            await api.call('chat.postMessage', { channel: event.channel, ...thread, text: escapeSlackText(summary), blocks: part,
                 mrkdwn: false, parse: 'none', unfurl_links: false, unfurl_media: false });
         }
         for (let i = 0; i < uploaded.length; i += 10) {
             if (!await canUseChannel(event.channel)) return false;
             await api.call('files.completeUploadExternal', {
-                channel_id: reply.channel, thread_ts: reply.thread_ts, files: uploaded.slice(i, i + 10),
+                channel_id: event.channel, ...thread, files: uploaded.slice(i, i + 10),
             });
         }
         return true;
@@ -255,7 +266,7 @@ function createSlackExpansion({ api, locale, signal, canUseChannel, warn = (_mes
         }
     }
 
-    async function publishThread(event, steps, presentation) {
+    async function publishFollowUps(event, steps, presentation) {
         // A failed or ambiguous post is never retried. Stop its continuations.
         for (const step of steps) if (!await publishStep(event, step, presentation)) return false;
         return true;
@@ -271,19 +282,19 @@ function createSlackExpansion({ api, locale, signal, canUseChannel, warn = (_mes
             if (match) candidates.push({ url, match });
         }
         if (!candidates.length || !await canUseChannel(event.channel)) return;
-        const unfurls = {}, threads = [];
+        const unfurls = {}, followUps = [];
         for (const { url, match } of candidates) {
             const steps = await readSteps(match, event);
             const presentation = { sourceUrl: url, providerId: match.provider.id, locale };
             const { blocks, attachments } = makeUnfurl(steps, presentation);
             if (blocks.length) unfurls[url] = { blocks };
-            if (!event.refresh && attachments.length) threads.push({ steps: attachments, presentation });
+            if (!event.refresh && attachments.length) followUps.push({ steps: attachments, presentation });
         }
         if (Object.keys(unfurls).length) {
             if (!await canUseChannel(event.channel)) return;
             await api.call('chat.unfurl', { channel: event.channel, ts: event.ts, unfurls });
         }
-        for (const { steps, presentation } of threads) if (!await publishThread(event, steps, presentation)) return;
+        for (const { steps, presentation } of followUps) if (!await publishFollowUps(event, steps, presentation)) return;
     }
 
     return async function expand(event) {
@@ -294,7 +305,7 @@ function createSlackExpansion({ api, locale, signal, canUseChannel, warn = (_mes
         if (!urls.length || !await canUseChannel(event.channel)) return;
         for (const match of urls) {
             const presentation = { sourceUrl: match.url, providerId: match.provider.id, locale };
-            if (!await publishThread(event, await readSteps(match, event), presentation)) return;
+            if (!await publishFollowUps(event, await readSteps(match, event), presentation)) return;
         }
     };
 }

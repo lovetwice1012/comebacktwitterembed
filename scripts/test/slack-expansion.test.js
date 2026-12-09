@@ -354,7 +354,8 @@ test('X’s Slack extractor keeps the real post author, body and single photo, a
     const twitter = require('../../src/providers/twitter');
     const xPhoto = 'https://pbs.twimg.com/media/attachment.jpg';
     const tweet = { user_name: 'Creator', user_screen_name: 'example', text: 'A photo and its description',
-        tweetURL: samples.twitter, mediaURLs: [xPhoto], tweetID: '1234567890123456789' };
+        tweetURL: samples.twitter, mediaURLs: [xPhoto], tweetID: '1234567890123456789',
+        replies: 15, retweets: 26, likes: 167, date: '2026-12-10T12:00:00Z' };
     const getSteps = data => extractSteps({ url: samples.twitter, provider: { ...twitter,
         extract: (message, url, settings, opts) => twitter.extract(message, url, settings, {
             ...opts, [twitter.prefetchOption]: structuredClone(data),
@@ -362,15 +363,19 @@ test('X’s Slack extractor keeps the real post author, body and single photo, a
     } }, { channel, ts, discordUserId }, 'ja');
 
     const [step] = await getSteps(tweet);
-    assert.equal(step.embeds[0].title, 'Creator');
+    assert.equal(step.embeds[0].title, 'Creator (@example)');
     assert.equal(step.embeds[0].description, 'A photo and its description');
     assert.equal(step.embeds[0].image.url, xPhoto);
     assert.equal(step.embeds[0].author, undefined);
     assert.equal(step.embeds[0].fields, undefined);
+    const blocks = makeBlocks(step, [], { providerId: 'twitter', sourceUrl: samples.twitter });
+    assert.equal(blocks[2].type, 'context');
+    assert.equal(blocks[2].elements[0].text, '💬 15件のリプライ • 🔁 26件のリポスト • ♥ 167件のいいね');
+    assert.match(blocks[2].elements[1].text, /^<!date\^\d+\^\{date_short_pretty\} \{time\}\|2026-12-10 12:00 UTC>$/);
     assert.deepEqual(await getSteps({ ...tweet, possibly_sensitive: true }), []);
 });
 
-test('an X video keeps the original card and sends one named media reply while refresh only updates the card', async () => {
+test('X shares a playable file alongside the source in its channel or existing thread and refresh only updates the card', async () => {
     const calls = [], uploads = [];
     const video = 'https://video.twimg.com/ext_tw_video/123/pu/vid/example.mp4';
     const expand = createSlackExpansion({
@@ -386,15 +391,18 @@ test('an X video keeps the original card and sends one named media reply while r
             return { name: 'upstream.mp4', bytes: Buffer.from('video'), contentType: 'video/mp4' };
         },
     });
+    await expand(authorizedEvent(postedUnfurl(), inlineConfig));
     await expand(authorizedEvent(postedUnfurl({ thread_ts: '1720000000.123456' }), inlineConfig));
     await expand(authorizedEvent(postedUnfurl({ is_unfurl_refresh: true }), inlineConfig));
-    assert.deepEqual(calls.map(([method]) => method), ['chat.unfurl', 'files.completeUploadExternal', 'chat.unfurl']);
-    assert.deepEqual(uploads, ['example-video.mp4']);
+    assert.deepEqual(calls.map(([method]) => method), ['chat.unfurl', 'files.completeUploadExternal',
+        'chat.unfurl', 'files.completeUploadExternal', 'chat.unfurl']);
+    assert.deepEqual(uploads, ['example-video.mp4', 'example-video.mp4']);
     const blocks = calls[0][1].unfurls[xLink].blocks;
     assert.equal(blocks[0].text.text, 'Creator\nThe actual post');
     assert.equal(blocks[1].image_url, xImage);
     assert.equal(blocks.length, 2);
-    assert.equal(calls[1][1].thread_ts, '1720000000.123456');
+    assert.deepEqual(calls[1][1], { channel_id: channel, files: [{ id: 'FVIDEO', title: 'example-video.mp4' }] });
+    assert.equal(calls[3][1].thread_ts, '1720000000.123456');
 });
 
 test('an uploaded file uses the parent thread and a refresh does not send the same file again', async () => {
